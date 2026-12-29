@@ -29,11 +29,11 @@ jobs:
       - name: Identify exact revision and asset name
         id: id
         run: |
-          export COMMIT=$(git rev-parse HEAD)
+          COMMIT=$(git rev-parse HEAD)
+          export COMMIT
           echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
           echo "stem=$(python3 ci/name.py)" >> "$GITHUB_OUTPUT"
       - name: Cache pinned root filesystem by manifest
-        id: base
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: inputs/debian13-arm64.tar.zst.part-*

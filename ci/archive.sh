@@ -16,7 +16,7 @@ awk -F '\t' 'BEGIN{print "package\tversion\tarchitecture\tstatus"} $4=="installe
 } > BUILDINFO.txt
 sha256sum update.img BUILDINFO.txt README_zh-CN.txt packages.tsv > SHA256SUMS.txt
 sha256sum -c SHA256SUMS.txt
-7zz a -t7z -mx=5 -m0=lzma2 -md=24m -mmt=4 -ms=off -bsp0 "$out/$STEM.7z" update.img BUILDINFO.txt README_zh-CN.txt packages.tsv SHA256SUMS.txt
+7za a -t7z -mx=5 -m0=lzma2 -md=24m -mmt=4 -ms=off -bsp0 "$out/$STEM.7z" update.img BUILDINFO.txt README_zh-CN.txt packages.tsv SHA256SUMS.txt
 cd "$out"
-7zz t -bsp0 "$STEM.7z"
+7za t -bsp0 "$STEM.7z"
 sha256sum "$STEM.7z" | tee "$STEM.7z.sha256"
