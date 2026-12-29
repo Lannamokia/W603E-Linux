@@ -1,0 +1,32 @@
+#!/bin/sh
+# Called after growfs on the board. Never replace an existing file or reformat it.
+set -eu
+export LC_ALL=C
+umask 077
+file=/swapfile
+size=2684354560
+[ "$(findmnt -n -o FSTYPE /)" = ext4 ] || exit 0
+[ "$(findmnt -n -o SOURCE /)" = /dev/mmcblk0p5 ] || exit 0
+if [ -L "$file" ]; then echo 'Refusing swapfile symlink' >&2; exit 1; fi
+if [ ! -e "$file" ]; then
+    # Keep at least another 2.5 GiB free. Failure must not block the desktop.
+    if [ "$(df -B1 --output=avail / | tail -1)" -lt 5368709120 ]; then
+        echo 'Not enough space for swapfile, keeping zram only' >&2
+        exit 0
+    fi
+    tmp=$(mktemp /.w603e-swap.XXXXXXXX)
+    trap 'rm -f -- "$tmp"' EXIT
+    trap 'exit 1' HUP INT TERM
+    fallocate -l "$size" "$tmp"
+    mkswap "$tmp"
+    mv -nT "$tmp" "$file"
+    [ ! -e "$tmp" ] || exit 1
+    trap - EXIT HUP INT TERM
+fi
+[ -f "$file" ] && [ "$(stat -c '%u:%g:%a:%h:%s' "$file")" = "0:0:600:1:$size" ] || {
+    echo 'Unexpected owner, mode, link count or size of /swapfile; not touching it' >&2
+    exit 1
+}
+if awk -v file="$file" '$1==file {active=1} END {exit !active}' /proc/swaps; then exit 0; fi
+[ "$(blkid -p -o value -s TYPE "$file")" = swap ] || { echo 'Not a swap file' >&2; exit 1; }
+exec swapon -p 10 "$file"

@@ -1,0 +1,2 @@
+LIBAVCODEC_61 { global: avcodec_open2; avcodec_send_packet; avcodec_free_context; };
+W603E_VLC_1 { global: w603e_vlc_ps; local: *; };

@@ -1,0 +1,12 @@
+ba2433387d9118e4d32fd2ded50ebfc36af980354c21a62c74b0fd993f014fe8  libkf6config-dev.deb  pool/main/k/kf6-kconfig/libkf6config-dev_6.13.0-2_arm64.deb
+35950bd095eb669f38ef20706a686bef805d8700de4240919b45de26fbedbe97  libkf6coreaddons-dev.deb  pool/main/k/kf6-kcoreaddons/libkf6coreaddons-dev_6.13.0-1_arm64.deb
+b0a6062e9e5d3759e0e61968b08bbfd785572c579fbc76832976158c4a198f5e  libkf6i18n-dev.deb  pool/main/k/kf6-ki18n/libkf6i18n-dev_6.13.0-1_arm64.deb
+458de4f6089e04acfd65a5df67ba52265841f24432cd10c8263b091df0144f50  qt6-base-dev-tools.deb  pool/main/q/qt6-base/qt6-base-dev-tools_6.8.2+dfsg-9+deb13u2_arm64.deb
+bf6d095482ad0ff8f805c0d3749d5c3d63f6b97a14d3c56e2111d5df6de1caa6  qt6-base-dev.deb  pool/main/q/qt6-base/qt6-base-dev_6.8.2+dfsg-9+deb13u2_arm64.deb
+fe6e124ca64e66b08699a4014d64b796a76b7c300ce065c066466ba912fa32a3 libkdsoap-dev.deb pool/main/k/kdsoap/libkdsoap-dev_2.2.0+dfsg-3_arm64.deb
+ec754c93166f1f3b1f9ee7da1c8dba92e5403cd658a12bd859b83a2c689695c7 libkdsoapwsdiscoveryclient-dev.deb pool/main/k/kdsoap-ws-discovery-client/libkdsoapwsdiscoveryclient-dev_0.4.0-2_arm64.deb
+d81b33308346d0b97e502bacb2d27d5850a585c9e097c3e97356ef65c233f160 libkf6dnssd-dev.deb pool/main/k/kf6-kdnssd/libkf6dnssd-dev_6.13.0-1_arm64.deb
+e4814f73959d5857c96af3babe9f23f9a37ef69220d05fc58960f5c4f88a1b5e libkf6kio-dev.deb pool/main/k/kf6-kio/libkf6kio-dev_6.13.0-6_arm64.deb
+b5275e648150a83fef015181b25d9dc8fd80aac39a6989e2c8fa2f74570f444f libkf6service-dev.deb pool/main/k/kf6-kservice/libkf6service-dev_6.13.0-1_arm64.deb
+a87255d5b22515f404645cf737b3b1465b5538ea07b1280f3cb23530bf00559c libsmbclient-dev.deb pool/main/s/samba/libsmbclient-dev_4.22.11+dfsg-0+deb13u1_arm64.deb
+afd3127e27539ed96b1810af6a2597af44142f7c5b82cbc26831be495cdc67a6  qmake6.deb  pool/main/q/qt6-base/qmake6_6.8.2+dfsg-9+deb13u2_arm64.deb

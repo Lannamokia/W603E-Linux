@@ -1,0 +1,5 @@
+#!/bin/sh
+if [ "$(id -u)" = "0" ]; then
+  exec /usr/local/sbin/w603e-reboot-loader
+fi
+exec /usr/bin/pkexec /usr/local/sbin/w603e-reboot-loader

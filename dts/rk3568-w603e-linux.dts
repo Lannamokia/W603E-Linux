@@ -1,0 +1,907 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * ZTE W603E_MH (rk3568_r_w600d2) Linux device tree
+ * Based on Rockchip RK3568 EVB1 DDR4 V10 and the board DTS extracted
+ * from the original Android 4.19 firmware.
+ */
+
+/dts-v1/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/pinctrl/rockchip.h>
+#include "rk3568-evb1-ddr4-v10.dtsi"
+#include "rk3568-linux.dtsi"
+
+/ {
+	model = "ZTE W603E_MH (RK3568)";
+	compatible = "zte,w603e-mh", "rockchip,rk3568-evb1-ddr4-v10", "rockchip,rk3568";
+
+	chosen {
+		/*
+		 * clk_ignore_unused + pd_ignore_unused are required: without
+		 * them clk_disable_unused()/genpd run between dwmmc probe and
+		 * the async mmc rescan and kill the SDMMC1/WiFi clocks, so the
+		 * MT7663S never answers (same workaround as CloudBook v23 DT).
+		 */
+		bootargs = "earlycon=uart8250,mmio32,0xfe660000 console=tty0 console=ttyFIQ0,115200 rdinit=/init root=/dev/mmcblk0p5 rootwait rw loglevel=7 ignore_loglevel panic=5 clk_ignore_unused pd_ignore_unused";
+	};
+
+	fiq-debugger {
+		rockchip,baudrate = <115200>;
+	};
+
+	vcc3v3_lcd_edp: vcc3v3-lcd-edp {
+		compatible = "regulator-fixed";
+		gpio = <&gpio2 RK_PD5 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		regulator-name = "vcc3v3_lcd_edp";
+		regulator-boot-on;
+		regulator-always-on;
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		vin-supply = <&vcc3v3_sys>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&lcd_edp_pwr_gpio>;
+		regulator-state-mem {
+			regulator-off-in-suspend;
+		};
+	};
+
+	usb2hubrst: usb2hub-rst {
+		compatible = "regulator-fixed";
+		regulator-name = "usb2hub_rst";
+		regulator-always-on;
+		regulator-boot-on;
+		enable-active-high;
+		gpio = <&gpio0 RK_PB0 GPIO_ACTIVE_HIGH>;
+	};
+
+	/*
+	 * MT7663S SDIO WiFi power rail (CloudBook Air v21+ model): GPIO0_A5 is
+	 * the active-low 3.3V WiFi enable and is wired as sdmmc1 vmmc-supply.
+	 * W603E V2 stock DT called the same pin vcc5v0_otg; later ZTE DTBs use
+	 * it as WIFI,poweren_gpio (ACTIVE_LOW) and CloudBook Air uses it as
+	 * vcc_wl (ACTIVE_LOW).
+	 */
+	vcc_wl: vcc-wl-regulator {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc_wl";
+		regulator-always-on;
+		regulator-boot-on;
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		gpio = <&gpio0 RK_PA5 GPIO_ACTIVE_LOW>;
+		vin-supply = <&vcc3v3_sys>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&wlan_power_on>;
+	};
+
+	/*
+	 * MT7663S combo (WiFi SDIO + BT) reset/enable: GPIO2_B7 must stay HIGH,
+	 * otherwise the whole combo chip is held in reset.  CloudBook Air v23
+	 * models this pin as an always-on fixed regulator; we do the same and
+	 * keep it away from the vendor rfkill-bt driver, which drives BT,reset
+	 * low ("bt turn off power") at probe and kills the SDIO function too.
+	 */
+	vcc_bt_rst_n: vcc-bt-rst-n-regulator {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc_bt_rst_n";
+		regulator-always-on;
+		regulator-boot-on;
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		enable-active-high;
+		gpio = <&gpio2 RK_PB7 GPIO_ACTIVE_HIGH>;
+		vin-supply = <&vcc3v3_sys>;
+	};
+
+	backlight: backlight {
+		compatible = "pwm-backlight";
+		status = "okay";
+		pwms = <&pwm2 0 25000 0>;
+		enable-gpios = <&gpio2 RK_PD3 GPIO_ACTIVE_HIGH>;
+		power-supply = <&vcc3v3_lcd_edp>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&lcd_edp_bl_gpio>;
+		brightness-levels = <
+			0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
+			16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31
+			32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47
+			48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63
+			64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79
+			80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95
+			96 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111
+			112 113 114 115 116 117 118 119 120 121 122 123 124 125 126 127
+			128 129 130 131 132 133 134 135 136 137 138 139 140 141 142 143
+			144 145 146 147 148 149 150 151 152 153 154 155 156 157 158 159
+			160 161 162 163 164 165 166 167 168 169 170 171 172 173 174 175
+			176 177 178 179 180 181 182 183 184 185 186 187 188 189 190 191
+			192 193 194 195 196 197 198 199 200 201 202 203 204 205 206 207
+			208 209 210 211 212 213 214 215 216 217 218 219 220 221 222 223
+			224 225 226 227 228 229 230 231 232 233 234 235 236 237 238 239
+			240 241 242 243 244 245 246 247 248 249 250 251 252 253 254 255>;
+		default-brightness-level = <200>;
+	};
+
+	edp_panel: edp-panel {
+		compatible = "simple-panel";
+		status = "okay";
+		power-supply = <&vcc3v3_lcd_edp>;
+		enable-gpios = <&gpio2 RK_PD4 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&lcd_edp_panel_gpio>;
+		backlight = <&backlight>;
+		prepare-delay-ms = <100>;
+		enable-delay-ms = <50>;
+		unprepare-delay-ms = <500>;
+		disable-delay-ms = <60>;
+		reset-delay-ms = <60>;
+		width-mm = <302>;
+		height-mm = <189>;
+
+		/*
+		 * BOE NV140WUM-N44 14" 1920x1200 eDP panel.
+		 * Timing matches the known-good ZTE W600E5G (same panel family).
+		 */
+		display-timings {
+			native-mode = <&panel_timing>;
+
+			panel_timing: timing0 {
+				clock-frequency = <164810000>;
+				hactive = <1920>;
+				vactive = <1200>;
+				hfront-porch = <48>;
+				hsync-len = <32>;
+				hback-porch = <180>;
+				vfront-porch = <3>;
+				vsync-len = <6>;
+				vback-porch = <51>;
+				hsync-active = <0>;
+				vsync-active = <0>;
+				de-active = <0>;
+				pixelclk-active = <0>;
+			};
+		};
+
+		ports {
+			panel_in_edp: endpoint {
+				remote-endpoint = <&edp_out_panel>;
+			};
+		};
+	};
+};
+
+/* Display: eDP on VP1, HDMI on VP0 */
+&route_edp {
+	status = "okay";
+	logo,uboot = "logo.bmp";
+	logo,kernel = "logo_kernel.bmp";
+	logo,mode = "center";
+	charge_logo,mode = "center";
+	connect = <&vp1_out_edp>;
+};
+
+&edp_in_vp0 {
+	status = "disabled";
+};
+
+&edp_in_vp1 {
+	status = "okay";
+};
+
+&route_hdmi {
+	status = "okay";
+	connect = <&vp0_out_hdmi>;
+};
+
+&hdmi_in_vp0 {
+	status = "okay";
+};
+
+&hdmi_in_vp1 {
+	status = "disabled";
+};
+
+/* HDMI output on VP0 (RK3568 DW-HDMI with internal Synopsys PHY). */
+&hdmi {
+	status = "okay";
+};
+
+&edp {
+	status = "okay";
+	force-hpd;
+	/delete-property/ hpd-gpios;
+
+	ports {
+		edp_out: port@1 {
+			reg = <1>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			edp_out_panel: endpoint@0 {
+				reg = <0>;
+				remote-endpoint = <&panel_in_edp>;
+			};
+		};
+	};
+};
+
+&edp_phy {
+	status = "okay";
+	edp_phy_set_v2_v3_v5;
+};
+
+&pwm2 {
+	/* W603E uses pwm2_m1 on GPIO0_B6, not the EVB1 pwm2_m0 default */
+	pinctrl-names = "active";
+	pinctrl-0 = <&pwm2m1_pins>;
+	status = "okay";
+};
+
+&pwm4 {
+	status = "disabled";
+};
+
+/* EVB1 backlight pwm5 claims GPIO0_C4 (stock masterresten) - disable. */
+&pwm5 {
+	status = "disabled";
+};
+
+/* EVB1 BT uart8 claims GPIO2_C5/C6; W603E BT is SDIO combo - disable. */
+&uart8 {
+	status = "disabled";
+};
+
+&pinctrl {
+	lcd-edp {
+		lcd_edp_bl_gpio: lcd-edp-bl-gpio {
+			rockchip,pins = <2 RK_PD3 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+
+		lcd_edp_panel_gpio: lcd-edp-panel-gpio {
+			rockchip,pins = <2 RK_PD4 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+
+		lcd_edp_pwr_gpio: lcd-edp-pwr-gpio {
+			rockchip,pins = <2 RK_PD5 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+	};
+
+	ec-reset {
+		/* Original gpio-leds pinmux: GPIO2_A1 is GPIO with pull-up,
+		 * driven low to release the ITE EC from reset. */
+		ec_reset_pin: ec-reset-pin {
+			rockchip,pins = <2 RK_PA1 RK_FUNC_GPIO &pcfg_pull_up>;
+		};
+	};
+
+	leds {
+		/* Original gpio-leds pinmux for battery LEDs; GPIO1_D5 resets
+		 * to sdmmc0_d0 (pull-up), which falsely lights the charging LED. */
+		led_bat_charging_pin: led-bat-charging-pin {
+			rockchip,pins = <1 RK_PD5 RK_FUNC_GPIO &pcfg_pull_down>;
+		};
+
+		led_bat_full_pin: led-bat-full-pin {
+			rockchip,pins = <3 RK_PA7 RK_FUNC_GPIO &pcfg_pull_down>;
+		};
+
+		led_power_pin: led-power-pin {
+			rockchip,pins = <3 RK_PB5 RK_FUNC_GPIO &pcfg_pull_down>;
+		};
+	};
+
+	sdio-pwrseq {
+		wlan_power_on: wifi-power-on {
+			rockchip,pins = <0 RK_PA5 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+
+		wifi_enable_zte: wifi-enable-zte {
+			rockchip,pins = <0 RK_PB5 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+	};
+
+	wireless-wlan {
+		wifi_host_wake_zte: wifi-host-wake-zte {
+			rockchip,pins = <2 RK_PA2 RK_FUNC_GPIO &pcfg_pull_down>;
+		};
+	};
+
+	wireless-bluetooth {
+		uart1_rtsn_zte: uart1-rtsn-zte {
+			rockchip,pins = <2 RK_PB5 2 &pcfg_pull_none>;
+		};
+
+		uart1_gpios_zte: uart1-gpios-zte {
+			rockchip,pins = <2 RK_PB5 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+	};
+};
+
+/* Disable EVB1-only peripherals that conflict with W603E GPIOs */
+&vcc_camera {
+	status = "disabled";
+};
+
+&vcc3v3_lcd0_n {
+	status = "disabled";
+};
+
+&vcc3v3_lcd1_n {
+	status = "disabled";
+};
+
+/*
+ * GPIO0_A5 now belongs to vcc_wl (WiFi power enable, active low), so the
+ * EVB1 vcc5v0_otg regulator that claimed the same pin is disabled and the
+ * OTG PHY no longer references it.
+ */
+&vcc5v0_otg {
+	status = "disabled";
+};
+
+&u2phy0_otg {
+	/delete-property/ vbus-supply;
+};
+
+&dsi0 {
+	status = "disabled";
+};
+
+&dsi1 {
+	status = "disabled";
+};
+
+&route_dsi0 {
+	status = "disabled";
+};
+
+&video_phy0 {
+	status = "disabled";
+};
+
+&video_phy1 {
+	status = "disabled";
+};
+
+&csi2_dphy_hw {
+	status = "disabled";
+};
+
+&csi2_dphy0 {
+	status = "disabled";
+};
+
+&rkisp {
+	status = "disabled";
+};
+
+&rkisp_mmu {
+	status = "disabled";
+};
+
+&rkisp_vir0 {
+	status = "disabled";
+};
+
+&i2c1 {
+	status = "disabled";
+};
+
+&i2c4 {
+	status = "disabled";
+};
+
+&i2c5 {
+	status = "disabled";
+};
+
+&gmac0 {
+	status = "disabled";
+};
+
+&gmac1 {
+	status = "disabled";
+};
+
+&pcie3x2 {
+	status = "disabled";
+};
+
+&pcie30phy {
+	status = "disabled";
+};
+
+&sata2 {
+	status = "disabled";
+};
+
+&sfc {
+	status = "disabled";
+};
+
+&nandc0 {
+	status = "disabled";
+};
+
+&sdmmc0 {
+	status = "disabled";
+};
+
+/*
+ * W603E V2 IO domains (matches stock V2 DT and CloudBook Air): VCCIO4 powers
+ * the GPIO2 bank that carries SDMMC1 (MT7663S SDIO) and is fed by the fixed
+ * 1.8V rail, not 3.3V.  Keeping the EVB1 default (vcc_3v3) makes the
+ * io-domain controller program 3.3V input thresholds while the SDIO bus
+ * actually swings 1.8V, so all card responses/data lines read back as 0.
+ */
+&pmu_io_domains {
+	vccio4-supply = <&vcc_1v8>;
+};
+
+/*
+ * Wi-Fi/BT: MediaTek MT7663S SDIO on sdmmc1 (fe2c0000).
+ * Experimental power model copied from CloudBook Air v23 (same ZTE RK3568
+ * platform):
+ *   vcc_wl (GPIO0_A5 active-low enable) -> vmmc-supply
+ *   vcca1v8_pmu (fixed 1.8V)            -> vqmmc-supply
+ *   GPIO0_PB5 ACTIVE_HIGH + 200 ms      -> sdio_pwrseq reset
+ *   150 MHz + SDR104 with standard CMD11 voltage switching.
+ */
+&sdmmc1 {
+	max-frequency = <150000000>;
+	bus-width = <4>;
+	disable-wp;
+	supports-sdio;
+	cap-sd-highspeed;
+	cap-sdio-irq;
+	keep-power-in-suspend;
+	mmc-pwrseq = <&sdio_pwrseq>;
+	non-removable;
+	pinctrl-names = "default";
+	pinctrl-0 = <&sdmmc1_bus4 &sdmmc1_clk &sdmmc1_cmd>;
+	sd-uhs-sdr104;
+	vmmc-supply = <&vcc_wl>;
+	vqmmc-supply = <&vcca1v8_pmu>;
+	status = "okay";
+};
+
+&sdmmc2 {
+	status = "disabled";
+};
+
+&sdio_pwrseq {
+	clocks = <&rk809 1>;
+	clock-names = "ext_clock";
+	pinctrl-names = "default";
+	pinctrl-0 = <&wifi_enable_zte>;
+	post-power-on-delay-ms = <200>;
+	reset-gpios = <&gpio0 RK_PB5 GPIO_ACTIVE_HIGH>;
+	status = "okay";
+};
+
+&i2c2 {
+	/* ITE IT8910E EC I2C interface (stock V2 DTB uses i2c2m1 on GPIO4_B4/B5) */
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c2m1_xfer>;
+	clock-frequency = <400000>;
+	status = "okay";
+};
+
+/*
+ * The vendor rfkill-wlan / rfkill-bt platform drivers are not used on this
+ * board (mainline-style MT7663S SDIO combo drives both WiFi and BT over SDIO).
+ * Keeping the EVB1 nodes enabled makes them clobber unrelated W603E pins that
+ * the EVB1 DTS binds there:
+ *   wireless_wlan:     WIFI,poweren-gpios = <&gpio3 RK_PD5>
+ *   wireless_bluetooth: BT,reset-gpios    = <&gpio3 RK_PA0> (stock smallresten)
+ *                      BT,wake-gpios      = <&gpio3 RK_PA2> (stock cameraen)
+ * GPIO2_B7 (stock btreset / combo reset) is held high by vcc_bt_rst_n instead.
+ */
+&wireless_wlan {
+	status = "disabled";
+};
+
+&wireless_bluetooth {
+	status = "disabled";
+};
+
+&leds {
+	status = "okay";
+	pinctrl-names = "default";
+	pinctrl-0 = <&led_bat_charging_pin &led_bat_full_pin &led_power_pin>;
+
+	/delete-node/ work;
+
+	/* Battery charging indicator (red): GPIO1_D5, active high
+	 * Driven by mainline power_supply LED trigger of the SBS battery.
+	 */
+	battery_charging: battery-charging {
+		label = "battery_charging";
+		gpios = <&gpio1 RK_PD5 GPIO_ACTIVE_HIGH>;
+		linux,default-trigger = "sbs-0-000b-charging";
+		default-state = "keep";
+		retain-state-suspended;
+	};
+
+	/* Battery full indicator (green): GPIO3_A7, active high */
+	battery_full: battery-full {
+		label = "battery_full";
+		gpios = <&gpio3 RK_PA7 GPIO_ACTIVE_HIGH>;
+		linux,default-trigger = "sbs-0-000b-full";
+		default-state = "keep";
+		retain-state-suspended;
+	};
+
+	/* Power button LED: GPIO3_B5, active high, on while system runs */
+	power_on: power-on {
+		label = "power_on";
+		gpios = <&gpio3 RK_PB5 GPIO_ACTIVE_HIGH>;
+		default-state = "on";
+		retain-state-suspended;
+	};
+};
+
+&pwm7 {
+	status = "disabled";
+};
+
+&sdhci {
+	supports-emmc;
+};
+
+/* Kernel panic -> PMUGRF reboot-mode = loader -> U-Boot enters Rockusb */
+&reboot_mode {
+	rockchip,panic-mode = "loader";
+};
+
+/*
+ * Vendor zte-gpio-ctl gpio-pwmenable: GPIO3_PB1 enables the eDP backlight
+ * PWM/boost supply. Without it the panel stays black even when pwm-backlight,
+ * GPIO2_PD3/PD4 and vcc3v3_lcd_edp all report enabled (same as W600E5G).
+ *
+ * Vendor zte-gpio-ctl gpio-ecpoweren: GPIO3_PA1 powers the ITE EC
+ * (keyboard/touchpad controller).  Original gpio-leds ec_reset on
+ * GPIO2_PA1 must also be driven low (see &gpio2 below).
+ */
+&gpio3 {
+	ec_power_hog: ec-power-hog {
+		gpio-hog;
+		gpios = <RK_PA1 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "ec-power-enable";
+	};
+
+	backlight_pwr_hog: backlight-pwr-hog {
+		gpio-hog;
+		gpios = <RK_PB1 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "backlight-pwmenable";
+	};
+
+	/*
+	 * Stock zte-gpio-ctl names (both must be high; the working CloudBook
+	 * v23 DTB also leaves these two pins driven high on this board):
+	 *   GPIO3_A0 = smallresten, GPIO3_A2 = cameraen.
+	 * Without driving them the MT7663S combo does not answer on SDIO.
+	 */
+	smallreset_hog: smallreset-hog {
+		gpio-hog;
+		gpios = <RK_PA0 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "smallresten";
+	};
+
+	cameraen_hog: cameraen-hog {
+		gpio-hog;
+		gpios = <RK_PA2 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "cameraen";
+	};
+
+	/* Match CloudBook v23 working output levels (undriven in our DT). */
+	mic_on_hog: mic-on-hog {
+		gpio-hog;
+		gpios = <RK_PA4 GPIO_ACTIVE_HIGH>;
+		output-low;
+		line-name = "cd-mic-on";
+	};
+
+	usb3hub_en_hog: usb3hub-en-hog {
+		gpio-hog;
+		gpios = <RK_PA5 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "cd-usb3hub-en";
+	};
+
+	touchpad_en_hog: touchpad-en-hog {
+		gpio-hog;
+		gpios = <RK_PB4 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "cd-touchpad-en";
+	};
+};
+
+/*
+ * Stock zte-gpio-ctl names: GPIO0_C4 = masterresten, GPIO0_C7 = zmreseten.
+ * The working CloudBook v23 DTB drives both high (vcc5v0-otg / vcc-keyboard
+ * regulators); keep them high explicitly here as well.
+ */
+&gpio0 {
+	masterresten_hog: masterresten-hog {
+		gpio-hog;
+		gpios = <RK_PC4 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "masterresten";
+	};
+
+	zmreseten_hog: zmreseten-hog {
+		gpio-hog;
+		gpios = <RK_PC7 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "zmreseten";
+	};
+
+	/* Match CloudBook v23 working output levels (undriven in our DT). */
+	pmic_hwreset_hog: pmic-hwreset-hog {
+		gpio-hog;
+		gpios = <RK_PA0 GPIO_ACTIVE_HIGH>;
+		output-low;
+		line-name = "cd-pmic-hwreset";
+	};
+
+	hallup_change_hog: hallup-change-hog {
+		gpio-hog;
+		gpios = <RK_PC0 GPIO_ACTIVE_HIGH>;
+		output-low;
+		line-name = "cd-hallup-change";
+	};
+
+	poweron_led_hog: poweron-led-hog {
+		gpio-hog;
+		gpios = <RK_PC2 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "cd-poweron-led";
+	};
+
+	bat_charging_hog: bat-charging-hog {
+		gpio-hog;
+		gpios = <RK_PC5 GPIO_ACTIVE_HIGH>;
+		output-low;
+		line-name = "cd-bat-charging";
+	};
+
+	bat_full_hog: bat-full-hog {
+		gpio-hog;
+		gpios = <RK_PC6 GPIO_ACTIVE_HIGH>;
+		output-low;
+		line-name = "cd-bat-full";
+	};
+};
+
+&gpio2 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&ec_reset_pin>;
+
+	ec_reset_hog: ec-reset-hog {
+		gpio-hog;
+		gpios = <RK_PA1 GPIO_ACTIVE_HIGH>;
+		output-low;
+		line-name = "ec-reset";
+	};
+
+	/* Match CloudBook v23 working output levels (undriven in our DT). */
+	hallup_protect_hog: hallup-protect-hog {
+		gpio-hog;
+		gpios = <RK_PB1 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "cd-hallup-protect";
+	};
+
+	hallup_state_hog: hallup-state-hog {
+		gpio-hog;
+		gpios = <RK_PC6 GPIO_ACTIVE_HIGH>;
+		output-low;
+		line-name = "cd-hallup-state";
+	};
+
+	/* PDM digital microphone enable (stock W603E V2 dmicen-gpios, GPIO2_D6) */
+	dmicen_hog: dmicen-hog {
+		gpio-hog;
+		gpios = <RK_PD6 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "cd-dmicen";
+	};
+};
+
+/* Match vendor W603E / W600E5G USB host1 (fd000000) DWC3 quirks */
+&usbhost_dwc3 {
+	/delete-property/ snps,parkmode-disable-hs-quirk;
+	/delete-property/ snps,parkmode-disable-ss-quirk;
+	snps,xhci-trb-ent-quirk;
+	snps,usb2-lpm-disable;
+};
+
+/*
+ * Vendor 6.12 rk356x.dtsi sets usb2phy0's clock-output-names to "usb480m_phy",
+ * which collides with clk-rk3568's own USB480M_PHY mux of the same name
+ * (clk_register returns -EEXIST).  Use the names clk-rk3568 expects, same as
+ * mainline rk356x.dtsi.
+ */
+&usb2phy0 {
+	clock-output-names = "clk_usbphy0_480m";
+};
+
+&usb2phy1 {
+	clock-output-names = "clk_usbphy1_480m";
+};
+
+/* ======================= Battery / charger ======================= */
+&pinctrl {
+	bq2570 {
+		/* BQ25700 charger-ok interrupt, GPIO3_A3 (active low) */
+		charger_ok_int: charger-ok-int {
+			rockchip,pins = <3 RK_PA3 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+	};
+};
+
+/* RK817 fuel gauge; parameters taken from the stock W603E V2 DT (2S 25Wh
+ * 3300mAh pack, OCV table in mV). */
+&rk809 {
+	battery {
+		compatible = "rk817,battery";
+		ocv_table = <6400 6792 6930 7107 7241 7304 7324 7338 7362 7405
+			     7439 7504 7578 7672 7765 7866 7985 8109 8189 8327 8500>;
+		design_capacity = <3300>;
+		design_qmax = <3500>;
+		bat_res = <150>;
+		sleep_enter_current = <300>;
+		sleep_exit_current = <300>;
+		sleep_filter_current = <100>;
+		power_off_thresd = <6400>;
+		zero_algorithm_vol = <7700>;
+		max_soc_offset = <60>;
+		monitor_sec = <5>;
+		sample_res = <10>;
+		virtual_power = <0>;
+		bat_res_up = <140>;
+		bat_res_down = <20>;
+	};
+};
+
+/* External TI BQ25703 charger on i2c0 (stock W603E V2 DT parameters). */
+&i2c0 {
+	bq25700@6b {
+		compatible = "ti,bq25703";
+		reg = <0x6b>;
+		extcon = <&usb2phy0>;
+		interrupt-parent = <&gpio3>;
+		interrupts = <RK_PA3 8>;	/* IRQ_TYPE_LEVEL_LOW */
+		pinctrl-names = "default";
+		pinctrl-0 = <&charger_ok_int>;
+		ti,charge-current = <3000000>;
+		ti,max-charge-voltage = <8700000>;
+		ti,max-input-voltage = <20000000>;
+		ti,max-input-current = <2000000>;
+		ti,input-current-sdp = <2000000>;
+		ti,input-current-dcp = <2000000>;
+		ti,input-current-cdp = <2000000>;
+		ti,input-current-dc = <2000000>;
+		ti,minimum-sys-voltage = <6150000>;
+		ti,otg-voltage = <5000000>;
+		ti,otg-current = <2000000>;
+		ti,input-current = <2000000>;
+		pd-charge-only = <0>;
+		board-version = <2>;
+		status = "okay";
+	};
+};
+
+
+/* ======================= Audio: PDM mic + ext speaker amp (stock V2) ======================= */
+&pdm {
+	pinctrl-names = "default";
+	pinctrl-0 = <&pdmm0_clk &pdmm0_clk1 &pdmm0_sdi1>;
+	rockchip,path-map = <1 2 3 0>;
+	status = "okay";
+};
+
+&pdm_mic_array {
+	status = "okay";
+};
+
+&pdmics {
+	dmicen-gpios = <&gpio2 RK_PD6 GPIO_ACTIVE_HIGH>;
+	wakeup-delay-ms = <50>;
+	status = "okay";
+};
+
+&rk809_codec {
+	use-ext-amplifier;
+	spk-ctl-gpios = <&gpio3 RK_PC3 GPIO_ACTIVE_HIGH>;
+};
+
+/* ======================= Power: SBS battery gauge (i2c0 0x0b) ======================= */
+&i2c0 {
+	smart_battery@0b {
+		compatible = "sbs,sbs-battery";
+		reg = <0x0b>;
+		sbs,i2c-retry-count = <2>;
+		sbs,poll-retry-count = <10>;
+		status = "okay";
+	};
+};
+
+/* ======================= Lid switch (stock W603E V2 hall pin GPIO4_B2) ======================= */
+&pinctrl {
+	hallstatus {
+		hall_irq: hall-irq {
+			rockchip,pins = <4 RK_PB2 RK_FUNC_GPIO &pcfg_pull_up>;
+		};
+	};
+};
+
+/ {
+	gpio-keys {
+		compatible = "gpio-keys";
+		pinctrl-names = "default";
+		pinctrl-0 = <&hall_irq>;
+		status = "okay";
+
+		lid-switch {
+			label = "Lid Switch";
+			linux,input-type = <5>;	/* EV_SW */
+			linux,code = <0>;		/* SW_LID */
+			gpios = <&gpio4 RK_PB2 GPIO_ACTIVE_LOW>;
+			wakeup-source;
+		};
+	};
+
+	/* Stock W603E V2 U-Boot off-mode charging animation */
+	charge-animation {
+		compatible = "rockchip,uboot-charge";
+		rockchip,uboot-charge-on = <1>;
+		rockchip,android-charge-on = <0>;
+		rockchip,uboot-low-power-voltage = <6400>;
+		rockchip,screen-on-voltage = <0>;
+		rockchip,auto-wakeup-interval = <30>;
+		rockchip,auto-wakeup-screen-invert = <0>;
+		status = "okay";
+	};
+};
+
+
+/* Stock W603E V2 suspend config (EVB1 default 0x5ec hangs on suspend/resume) */
+&rockchip_suspend {
+	rockchip,sleep-mode-config = <0x4c4>;
+	rockchip,wakeup-config = <0x10>;
+};
+
+/* The V2 jack grounds GPIO3_C2 when inserted. The EVB pull-down
+ * makes an open jack look inserted too, so changing polarity alone fails.
+ */
+&hp_det {
+	rockchip,pins = <3 RK_PC2 RK_FUNC_GPIO &pcfg_pull_up>;
+};
+
+&rk809_sound {
+	hp-det-gpio = <&gpio3 RK_PC2 GPIO_ACTIVE_LOW>;
+	/* Stock V2 headset switch: ADC2 reads ~23 mV without bias,
+	 * ~1170 mV with a four-pole headset and GPIO0_C3 asserted.
+	 */
+	headset-ctl-gpios = <&gpio0 RK_PC3 GPIO_ACTIVE_HIGH>;
+	io-channels = <&saradc 2>;
+	io-channel-names = "adc-detect";
+};
+
+/* Only the I2S0 HDMI and RK809 outputs are wired; hide the EVB SPDIF card. */
+/ {
+	spdif-sound {
+		status = "disabled";
+	};
+};
+
+&hdmi_sound {
+	status = "okay";
+};

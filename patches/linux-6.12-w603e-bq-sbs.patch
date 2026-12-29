@@ -1,0 +1,622 @@
+diff --git a/drivers/power/supply/bq25700_charger.c b/drivers/power/supply/bq25700_charger.c
+--- a/drivers/power/supply/bq25700_charger.c
++++ b/drivers/power/supply/bq25700_charger.c
+@@ -24,6 +24,8 @@
+ #include <linux/power_supply.h>
+ #include <linux/gpio.h>
+ #include <linux/of_gpio.h>
++#include <linux/gpio/consumer.h>
++#include <linux/pm_wakeirq.h>
+ 
+ static int dbg_enable;
+ module_param_named(dbg_level, dbg_enable, int, 0644);
+@@ -176,6 +178,12 @@
+ 	struct delayed_work		host_work1;
+ 	struct delayed_work		discnt_work1;
+ 	struct delayed_work		irq_work;
++	struct gpio_desc		*acok;
++	int				sc_status;
++	int				sbs_status;
++	int				iin_cap;
++	atomic_t			acok_edges;
++	unsigned int			faults;
+ 	struct notifier_block		cable_cg_nb;
+ 	struct notifier_block		cable_host_nb;
+ 	struct notifier_block		cable_cg_nb1;
+@@ -1948,6 +1956,402 @@
+ 	return 0;
+ }
+ 
++/* W603E V2: the USB0 host must never control adapter charging or boost.
++ * The board uses the 0x6601 SC8886 register profile (little-endian words).
++ * Keep legacy BQ USB/PD notifiers and unconditional hw_init out of this path.
++ */
++#define SC8886_AC		BIT(15)
++#define SC8886_CHARGING		(BIT(10) | BIT(9))
++#define SC8886_UNSAFE		(BIT(13) | BIT(8) | GENMASK(7, 0))
++#define SC8886_VREG		GENMASK(14, 3)
++#define SC8886_WDT_5S		1
++#define SC8886_W603E_ID		0x6601
++#define SC8886_FAULTS		GENMASK(7, 0)
++
++static int w603e_sc_identify(struct bq25700_device *bq)
++{
++	unsigned int id;
++	int ret;
++
++	/* Match both bytes from one transfer, not just DeviceID or the DT. */
++	ret = regmap_read(bq->regmap, 0x2e, &id);
++	if (ret)
++		return ret;
++	return id == SC8886_W603E_ID ? 0 : -ENODEV;
++}
++
++static int w603e_sc_status(struct bq25700_device *bq)
++{
++	unsigned int status;
++	int ret;
++
++	/* Some fault bits clear on read. Read the whole word only once. */
++	ret = regmap_read(bq->regmap, 0x20, &status);
++	if (ret)
++		return ret;
++	ret = gpiod_get_value_cansleep(bq->acok);
++	if (ret < 0)
++		return ret;
++	/* Don't restart after a clear-on-read fault without a real unplug. */
++	if (!ret && !(status & (SC8886_AC | BIT(8))))
++		bq->faults = 0;
++	bq->faults |= status & SC8886_FAULTS;
++	if (!ret || (status & BIT(8)))
++		status &= ~SC8886_AC;
++	return status | bq->faults;
++}
++
++static bool w603e_sc_ok(int status)
++{
++	return status >= 0 && (status & (SC8886_AC | SC8886_UNSAFE)) == SC8886_AC;
++}
++
++static int w603e_sc_stop(struct bq25700_device *bq)
++{
++	int ret = bq25700_field_write(bq, CHARGE_CURRENT, 0);
++
++	if (ret || bq25700_field_read(bq, CHARGE_CURRENT) != 0) {
++		dev_err_ratelimited(bq->dev, "Cannot confirm zero charge current\n");
++		return -EIO;
++	}
++	return 0;
++}
++
++/* The generic SBS driver reports UNKNOWN for packs with no general health
++ * command. W603E charge alarms are checked in sbs-battery.c before that.
++ * Use only the normal, initialized 2S fast-charge range for this revision;
++ * never improvise recovery of a cold, hot or deeply discharged pack.
++ */
++static bool w603e_sc_request(struct bq25700_device *bq, struct power_supply *sbs,
++			      unsigned int *cc, unsigned int *cv)
++{
++	union power_supply_propval present, model, design, level, temp, ua, uv, vbat, health;
++
++	if (power_supply_get_property(sbs, POWER_SUPPLY_PROP_PRESENT, &present) ||
++	    present.intval != 1 ||
++	    power_supply_get_property(sbs, POWER_SUPPLY_PROP_MODEL_NAME, &model) ||
++	    !model.strval || strcmp(model.strval, "NB0247-26A589") ||
++	    power_supply_get_property(sbs, POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN, &design) ||
++	    design.intval != 7600000 ||
++	    power_supply_get_property(sbs, POWER_SUPPLY_PROP_CAPACITY_LEVEL, &level) ||
++	    level.intval != POWER_SUPPLY_CAPACITY_LEVEL_NORMAL ||
++	    power_supply_get_property(sbs, POWER_SUPPLY_PROP_TEMP, &temp) ||
++	    temp.intval < 100 || temp.intval > 400 ||
++	    power_supply_get_property(sbs, POWER_SUPPLY_PROP_VOLTAGE_NOW, &vbat) ||
++	    power_supply_get_property(sbs, POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX, &ua) ||
++	    power_supply_get_property(sbs, POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX, &uv) ||
++	    power_supply_get_property(sbs, POWER_SUPPLY_PROP_HEALTH, &health) ||
++	    (health.intval != POWER_SUPPLY_HEALTH_UNKNOWN &&
++	     health.intval != POWER_SUPPLY_HEALTH_GOOD))
++		return false;
++
++	if (ua.intval < 64000 || ua.intval > 8128000 ||
++	    uv.intval < 7600000 || uv.intval > 8700000)
++		return false;
++
++	/* Round down. Also cap this trial at the observed pack request;
++	 * the original 3 A / 8.7 V DT values are ceilings, not defaults.
++	 */
++	*cc = min(bq->init_data.ichg, min(ua.intval, 1485000) / 64000U);
++	*cv = min(bq->init_data.max_chg_vol, min(uv.intval, 8640000) / 8000U * 8);
++	return *cc && *cv >= 7600 && vbat.intval >= 6150000 && vbat.intval <= *cv * 1000;
++}
++
++static bool w603e_sc_controls_ok(struct bq25700_device *bq)
++{
++	unsigned int opt0, opt1, opt2, opt3, vin, vsys;
++
++	/* SC8886 pp.17,34: VINREG = VBUS(no load) - 1.28 V, 3.2 V offset.
++	 * Only qualify the high-voltage adapter profile seen on this board.
++	 * This is NOT a negotiated power rating. Never rewrite VINREG/VSYS.
++	 */
++	if (regmap_read(bq->regmap, 0x0a, &vin) ||
++	    regmap_read(bq->regmap, 0x0c, &vsys))
++		return false;
++	vin = 3200 + (vin & GENMASK(13, 6));
++	vsys &= GENMASK(13, 8);
++	if (vin < 16000 || vin > 18720 || (vsys != 5120 && vsys != 6144))
++		return false;
++
++	/* Require watchdog, IDPM, ILIM, BATOC, BATFET clamp and 10 mOhm
++	 * scaling. Do not clear charge inhibit or switch out of OTG/learn.
++	 */
++	return !regmap_read(bq->regmap, 0x00, &opt0) &&
++	       (opt0 & (GENMASK(14, 12) | BIT(6) | BIT(5) | GENMASK(2, 0))) ==
++			(BIT(13) | BIT(2) | BIT(1)) &&
++	       !regmap_read(bq->regmap, 0x30, &opt1) &&
++	       !(opt1 & (BIT(11) | BIT(10) | BIT(2) | BIT(1))) &&
++	       !regmap_read(bq->regmap, 0x32, &opt2) &&
++	       (opt2 & (BIT(7) | BIT(1))) == (BIT(7) | BIT(1)) &&
++	       !regmap_read(bq->regmap, 0x34, &opt3) && !(opt3 & GENMASK(15, 11));
++}
++
++static bool w603e_sc_input(struct bq25700_device *bq)
++{
++	int host, dpm;
++
++	/* IIN_HOST and IIN_DPM have a +50 mA offset (SC8886 pp.36,41).
++	 * A replug may restore the high POR limit. Never raise a lower one.
++	 */
++	host = bq25700_field_read(bq, INPUT_CURRENT);
++	if (host < 0 || !w603e_sc_controls_ok(bq))
++		return false;
++	if (host > bq->iin_cap && bq25700_field_write(bq, INPUT_CURRENT, bq->iin_cap))
++		return false;
++	host = bq25700_field_read(bq, INPUT_CURRENT);
++	dpm = bq25700_field_read(bq, INPUT_CURRENT_DPM);
++	return host >= 0 && host <= bq->iin_cap && dpm >= 0 && dpm <= host;
++}
++
++static bool w603e_sc_apply(struct bq25700_device *bq, unsigned int cc, unsigned int cv,
++			   int edges)
++{
++	unsigned int voltage;
++
++	/* SC8886 has one extra 8 mV bit vs. BQ25703. Stop before changing
++	 * voltage, then verify the target before arming current last.
++	 */
++	if (regmap_read(bq->regmap, 0x04, &voltage))
++		return false;
++	if ((voltage & SC8886_VREG) != cv &&
++	    (w603e_sc_stop(bq) || regmap_update_bits(bq->regmap, 0x04, SC8886_VREG, cv) ||
++	     regmap_read(bq->regmap, 0x04, &voltage) || (voltage & SC8886_VREG) != cv))
++		return false;
++
++	/* Force a real watchdog service even when the setpoint is unchanged. */
++	return w603e_sc_input(bq) && w603e_sc_ok(w603e_sc_status(bq)) &&
++	       atomic_read(&bq->acok_edges) == edges &&
++	       !regmap_field_force_write(bq->rmap_fields[CHARGE_CURRENT], cc) &&
++	       bq25700_field_read(bq, CHARGE_CURRENT) == cc;
++}
++
++static void w603e_sc_work(struct work_struct *work)
++{
++	struct bq25700_device *bq = container_of(to_delayed_work(work),
++						struct bq25700_device, irq_work);
++	int edges = atomic_read(&bq->acok_edges);
++	struct power_supply *sbs;
++	union power_supply_propval state;
++	unsigned int cc, cv;
++	bool armed = false;
++	int status, ret;
++
++	status = w603e_sc_identify(bq);
++	if (status) {
++		/* Do not write to a device we can no longer identify. The
++		 * independently running watchdog drops ICHG on a bus failure.
++		 */
++		dev_err_ratelimited(bq->dev, "SC8886 identity unavailable: %d\n", status);
++		goto notify;
++	}
++	status = w603e_sc_status(bq);
++	sbs = power_supply_get_by_name("sbs-0-000b");
++	if (!sbs || power_supply_get_property(sbs, POWER_SUPPLY_PROP_STATUS, &state)) {
++		bq->sbs_status = -1;
++	} else {
++		if (bq->sbs_status != state.intval) {
++			bq->sbs_status = state.intval;
++			power_supply_changed(sbs);
++		}
++		if (w603e_sc_ok(status) &&
++		    (state.intval == POWER_SUPPLY_STATUS_CHARGING ||
++		     state.intval == POWER_SUPPLY_STATUS_NOT_CHARGING ||
++		     state.intval == POWER_SUPPLY_STATUS_DISCHARGING) &&
++		    w603e_sc_request(bq, sbs, &cc, &cv) && w603e_sc_input(bq))
++			armed = w603e_sc_apply(bq, cc, cv, edges);
++	}
++	if (sbs)
++		power_supply_put(sbs);
++	if (armed)
++		status = w603e_sc_status(bq);
++	if (!armed || !w603e_sc_ok(status) || atomic_read(&bq->acok_edges) != edges) {
++		ret = w603e_sc_stop(bq);
++		if (ret)
++			status = ret;
++		else if (w603e_sc_ok(status))
++			status = w603e_sc_status(bq);
++	}
++notify:
++	if (status != READ_ONCE(bq->sc_status)) {
++		WRITE_ONCE(bq->sc_status, status);
++		power_supply_changed(bq->supply_charger);
++	}
++	/* A queued edge wins over the periodic recheck. No writes from IRQ. */
++	queue_delayed_work(system_freezable_power_efficient_wq, &bq->irq_work,
++			   status >= 0 && !(status & SC8886_AC) ? 15 * HZ : HZ);
++}
++
++static void w603e_sc_recheck(struct bq25700_device *bq)
++{
++	mod_delayed_work(system_freezable_power_efficient_wq, &bq->irq_work,
++			 msecs_to_jiffies(300));
++}
++
++static irqreturn_t w603e_sc_edge(int irq, void *data)
++{
++	struct bq25700_device *bq = data;
++
++	atomic_inc(&bq->acok_edges);
++	w603e_sc_recheck(bq);
++	return IRQ_HANDLED;
++}
++
++static int w603e_sc_get(struct power_supply *psy, enum power_supply_property prop,
++			union power_supply_propval *val)
++{
++	struct bq25700_device *bq = power_supply_get_drvdata(psy);
++	int status = READ_ONCE(bq->sc_status);
++	unsigned int voltage;
++	int ret;
++
++	if (prop == POWER_SUPPLY_PROP_MANUFACTURER) {
++		val->strval = "Southchip";
++		return 0;
++	}
++	if (prop == POWER_SUPPLY_PROP_MODEL_NAME) {
++		val->strval = "SC8886";
++		return 0;
++	}
++	if (status < 0)
++		return status;
++	switch (prop) {
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
++		ret = bq25700_field_read(bq, CHARGE_CURRENT);
++		if (ret < 0)
++			return ret;
++		val->intval = ret * 64000;
++		break;
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
++		ret = regmap_read(bq->regmap, 0x04, &voltage);
++		if (ret)
++			return ret;
++		val->intval = (voltage & SC8886_VREG) * 1000;
++		break;
++	case POWER_SUPPLY_PROP_INPUT_VOLTAGE_LIMIT:
++		ret = regmap_read(bq->regmap, 0x0a, &voltage);
++		if (ret)
++			return ret;
++		val->intval = (3200 + (voltage & GENMASK(13, 6))) * 1000;
++		break;
++	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
++		status = bq25700_field_read(bq, INPUT_CURRENT_DPM);
++		if (status < 0)
++			return status;
++		val->intval = (status + 1) * 50000;
++		break;
++	case POWER_SUPPLY_PROP_ONLINE:
++		val->intval = !!(status & SC8886_AC);
++		break;
++	case POWER_SUPPLY_PROP_STATUS:
++		if (!(status & SC8886_AC))
++			val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
++		else if (w603e_sc_ok(status) && (status & SC8886_CHARGING))
++			val->intval = POWER_SUPPLY_STATUS_CHARGING;
++		else
++			val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
++		break;
++	case POWER_SUPPLY_PROP_HEALTH:
++		val->intval = status & SC8886_FAULTS ? POWER_SUPPLY_HEALTH_UNSPEC_FAILURE :
++						       POWER_SUPPLY_HEALTH_GOOD;
++		break;
++	default:
++		return -EINVAL;
++	}
++	return 0;
++}
++
++static enum power_supply_property w603e_sc_props[] = {
++	POWER_SUPPLY_PROP_MANUFACTURER, POWER_SUPPLY_PROP_MODEL_NAME,
++	POWER_SUPPLY_PROP_ONLINE, POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
++	POWER_SUPPLY_PROP_INPUT_VOLTAGE_LIMIT,
++	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT,
++	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
++	POWER_SUPPLY_PROP_STATUS, POWER_SUPPLY_PROP_HEALTH,
++};
++
++static const struct power_supply_desc w603e_sc_desc = {
++	.name = "bq25700-charger", /* Preserve the existing supply name. */
++	.type = POWER_SUPPLY_TYPE_MAINS,
++	.properties = w603e_sc_props,
++	.num_properties = ARRAY_SIZE(w603e_sc_props),
++	.get_property = w603e_sc_get,
++};
++
++static void w603e_sc_cleanup(void *data)
++{
++	struct bq25700_device *bq = data;
++
++	disable_delayed_work_sync(&bq->irq_work);
++	if (!w603e_sc_identify(bq))
++		w603e_sc_stop(bq);
++	dev_pm_clear_wake_irq(bq->dev);
++	device_init_wakeup(bq->dev, false);
++}
++
++static int w603e_sc_probe(struct bq25700_device *bq)
++{
++	struct device *dev = bq->dev;
++	struct power_supply_config cfg = { .of_node = dev->of_node, .drv_data = bq };
++	u32 rev, input, dc, cc, cv;
++	int ret, irq;
++
++	if (!of_machine_is_compatible("zte,w603e-mh") || bq->client->addr != 0x6b ||
++	    !of_device_is_compatible(dev->of_node, "zte,w603e-v2-sc8886") ||
++	    device_property_read_u32(dev, "board-version", &rev) || rev != 2)
++		return dev_err_probe(dev, -ENODEV, "W603E V2 charger DT mismatch\n");
++	ret = w603e_sc_identify(bq);
++	if (ret)
++		return dev_err_probe(dev, ret, "Expected SC8886 ID 0x6601; no writes\n");
++	if (device_property_read_u32(dev, "ti,max-input-current", &input) ||
++	    device_property_read_u32(dev, "ti,input-current-dc", &dc) ||
++	    device_property_read_u32(dev, "ti,charge-current", &cc) ||
++	    device_property_read_u32(dev, "ti,max-charge-voltage", &cv))
++		return -EINVAL;
++	/* No contract from USB0. Limit this trial to 1 A at the adapter,
++	 * independent of the larger board ceiling. Retain any lower ILIM.
++	 */
++	input = min3(input, dc, 1000000U);
++	if (input < 50000 || cc < 64000 || cc > 3000000 || cv < 7600000 || cv > 8700000)
++		return -EINVAL;
++	bq->iin_cap = input / 50000 - 1;
++	bq->init_data.ichg = cc / 64000;
++	bq->init_data.max_chg_vol = cv / 8000 * 8;
++	atomic_set(&bq->acok_edges, 0);
++	bq->acok = devm_gpiod_get(dev, "acok", GPIOD_IN);
++	if (IS_ERR(bq->acok))
++		return PTR_ERR(bq->acok);
++	irq = gpiod_to_irq(bq->acok);
++	if (irq < 0)
++		return irq;
++
++	/* Never run the vendor hw_init (unconditional 3 A, watchdog off). */
++	if (w603e_sc_stop(bq) || bq25700_field_write(bq, WDTWR_ADJ, SC8886_WDT_5S) ||
++	    bq25700_field_read(bq, WDTWR_ADJ) != SC8886_WDT_5S)
++		return -EIO;
++	bq->sc_status = -ENODATA;
++	bq->sbs_status = -1;
++	bq->supply_charger = devm_power_supply_register(dev, &w603e_sc_desc, &cfg);
++	if (IS_ERR(bq->supply_charger))
++		return PTR_ERR(bq->supply_charger);
++	INIT_DELAYED_WORK(&bq->irq_work, w603e_sc_work);
++	ret = devm_add_action_or_reset(dev, w603e_sc_cleanup, bq);
++	if (ret)
++		return ret;
++	ret = devm_request_irq(dev, irq, w603e_sc_edge, IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING,
++			       "w603e-acok", bq);
++	if (ret)
++		return ret;
++	ret = device_init_wakeup(dev, true);
++	if (ret)
++		return ret;
++	ret = dev_pm_set_wake_irq(dev, irq);
++	if (ret)
++		return ret;
++	dev_info(dev, "W603E V2 SC8886 0x6601: ACOK/SBS policy, USB0 boost isolated\n");
++	w603e_sc_recheck(bq);
++	return 0;
++}
++
+ static int bq25700_probe(struct i2c_client *client)
+ {
+ 	struct i2c_adapter *adapter = to_i2c_adapter(client->dev.parent);
+@@ -1968,10 +2372,14 @@
+ 	charger->client = client;
+ 	charger->dev = dev;
+ 
+-	charger_np = of_find_compatible_node(NULL, NULL, "ti,bq25700");
+-	if (!charger_np)
+-		charger_np = of_find_compatible_node(NULL, NULL, "southchip,sc8885");
++	charger_np = NULL;
++	if (!of_device_is_compatible(dev->of_node, "zte,w603e-v2-sc8886")) {
++		charger_np = of_find_compatible_node(NULL, NULL, "ti,bq25700");
++		if (!charger_np)
++			charger_np = of_find_compatible_node(NULL, NULL, "southchip,sc8885");
++	}
+ 	if (charger_np) {
++		of_node_put(charger_np);
+ 		charger->regmap = devm_regmap_init_i2c(client,
+ 						       &bq25700_regmap_config);
+ 		if (IS_ERR(charger->regmap)) {
+@@ -2015,6 +2423,10 @@
+ 	}
+ 	i2c_set_clientdata(client, charger);
+ 
++	if (of_machine_is_compatible("zte,w603e-mh") ||
++	    of_device_is_compatible(dev->of_node, "zte,w603e-v2-sc8886"))
++		return w603e_sc_probe(charger);
++
+ 	/*read chip id. Confirm whether to support the chip*/
+ 	charger->chip_id = bq25700_field_read(charger, DEVICE_ID);
+ 
+@@ -2090,6 +2502,13 @@
+ 	int vol_idx;
+ 	struct bq25700_device *charger = i2c_get_clientdata(client);
+ 
++	if (charger->acok) {
++		disable_delayed_work_sync(&charger->irq_work);
++		if (!w603e_sc_identify(charger))
++			w603e_sc_stop(charger);
++		return;
++	}
++
+ 	vol_idx = bq25700_find_idx(DEFAULT_INPUTVOL, TBL_INPUTVOL);
+ 	bq25700_field_write(charger, INPUT_VOLTAGE, vol_idx);
+ 	bq25700_field_write(charger, INPUT_CURRENT,
+@@ -2104,6 +2523,16 @@
+ {
+ 	struct bq25700_device *charger = dev_get_drvdata(dev);
+ 
++	if (charger->acok) {
++		/* No SBS supervision in deep sleep. Restart from fresh data. */
++		disable_delayed_work_sync(&charger->irq_work);
++		if (!w603e_sc_identify(charger) && !w603e_sc_stop(charger))
++			return 0;
++		enable_delayed_work(&charger->irq_work);
++		w603e_sc_recheck(charger);
++		return -EIO;
++	}
++
+ 	if (!bq25700_field_read(charger, AC_STAT))
+ 		bq25700_field_write(charger, EN_LWPWR, 1);
+ 
+@@ -2113,6 +2542,13 @@
+ static int bq25700_pm_resume(struct device *dev)
+ {
+ 	struct bq25700_device *charger = dev_get_drvdata(dev);
++
++	if (charger->acok) {
++		charger->sbs_status = -1;
++		enable_delayed_work(&charger->irq_work);
++		w603e_sc_recheck(charger);
++		return 0;
++	}
+ 
+ 	bq25700_field_write(charger, EN_LWPWR, 0);
+ 
+@@ -2134,6 +2570,7 @@
+ 	{ .compatible = "ti,bq25703", },
+ 	{ .compatible = "southchip,sc8885", },
+ 	{ .compatible = "southchip,sc8886", },
++	{ .compatible = "zte,w603e-v2-sc8886", },
+ 	{ },
+ };
+ MODULE_DEVICE_TABLE(of, bq25700_of_match);
+diff --git a/drivers/power/supply/sbs-battery.c b/drivers/power/supply/sbs-battery.c
+--- a/drivers/power/supply/sbs-battery.c
++++ b/drivers/power/supply/sbs-battery.c
+@@ -596,7 +596,23 @@
+ 	if (psp == POWER_SUPPLY_PROP_PRESENT)
+ 		val->intval = 1; /* battery present */
+ 	else { /* POWER_SUPPLY_PROP_HEALTH */
+-		if (sbs_bat_needs_calibration(client)) {
++		/* W603E uses the pack's own limits. Don't mask SBS 0x16
++		 * overcharged, terminate-charge or overtemperature alarms
++		 * with the generic UNKNOWN health result.
++		 */
++		if (of_machine_is_compatible("zte,w603e-mh") &&
++		    (ret & (BIT(15) | BIT(14) | BIT(12)))) {
++			val->intval = (ret & BIT(12)) ? POWER_SUPPLY_HEALTH_OVERHEAT :
++						       POWER_SUPPLY_HEALTH_UNSPEC_FAILURE;
++		} else if (of_machine_is_compatible("zte,w603e-mh")) {
++			if (!(ret & BATTERY_INITIALIZED))
++				return -ENODATA;
++			ret = sbs_read_word_data(client, sbs_data[REG_BATTERY_MODE].addr);
++			if (ret < 0)
++				return ret;
++			val->intval = ret & BIT(7) ? POWER_SUPPLY_HEALTH_CALIBRATION_REQUIRED :
++						     POWER_SUPPLY_HEALTH_UNKNOWN;
++		} else if (sbs_bat_needs_calibration(client)) {
+ 			val->intval = POWER_SUPPLY_HEALTH_CALIBRATION_REQUIRED;
+ 		} else {
+ 			/* SBS spec doesn't have a general health command. */
+@@ -650,7 +666,9 @@
+ 		else
+ 			val->intval = POWER_SUPPLY_STATUS_CHARGING;
+ 
+-		sbs_status_correct(client, &val->intval);
++		ret = sbs_status_correct(client, &val->intval);
++		if (ret < 0 && of_machine_is_compatible("zte,w603e-mh"))
++			return ret;
+ 
+ 		if (chip->poll_time == 0)
+ 			chip->last_state = val->intval;
+diff --git a/arch/arm64/boot/dts/rockchip/rk3568-w603e-linux.dts b/arch/arm64/boot/dts/rockchip/rk3568-w603e-linux.dts
+--- a/arch/arm64/boot/dts/rockchip/rk3568-w603e-linux.dts
++++ b/arch/arm64/boot/dts/rockchip/rk3568-w603e-linux.dts
+@@ -520,7 +520,7 @@
+ 		label = "battery_charging";
+ 		gpios = <&gpio1 RK_PD5 GPIO_ACTIVE_HIGH>;
+ 		linux,default-trigger = "sbs-0-000b-charging";
+-		default-state = "keep";
++		default-state = "off";
+ 		retain-state-suspended;
+ 	};
+ 
+@@ -529,7 +529,7 @@
+ 		label = "battery_full";
+ 		gpios = <&gpio3 RK_PA7 GPIO_ACTIVE_HIGH>;
+ 		linux,default-trigger = "sbs-0-000b-full";
+-		default-state = "keep";
++		default-state = "off";
+ 		retain-state-suspended;
+ 	};
+ 
+@@ -739,7 +739,7 @@
+ /* ======================= Battery / charger ======================= */
+ &pinctrl {
+ 	bq2570 {
+-		/* BQ25700 charger-ok interrupt, GPIO3_A3 (active low) */
++		/* SC8886 CHRG_OK, GPIO3_A3 (high with a valid adapter) */
+ 		charger_ok_int: charger-ok-int {
+ 			rockchip,pins = <3 RK_PA3 RK_FUNC_GPIO &pcfg_pull_none>;
+ 		};
+@@ -770,29 +770,19 @@
+ 	};
+ };
+ 
+-/* External TI BQ25703 charger on i2c0 (stock W603E V2 DT parameters). */
++/* No generic fallback: older kernels must not apply the BQ USB policy. */
+ &i2c0 {
+-	bq25700@6b {
+-		compatible = "ti,bq25703";
++	w603e_charger: charger@6b {
++		compatible = "zte,w603e-v2-sc8886";
+ 		reg = <0x6b>;
+-		extcon = <&usb2phy0>;
+-		interrupt-parent = <&gpio3>;
+-		interrupts = <RK_PA3 8>;	/* IRQ_TYPE_LEVEL_LOW */
++		acok-gpios = <&gpio3 RK_PA3 GPIO_ACTIVE_HIGH>;
+ 		pinctrl-names = "default";
+ 		pinctrl-0 = <&charger_ok_int>;
++		/* Board ceilings only; live SBS requests always take precedence. */
+ 		ti,charge-current = <3000000>;
+ 		ti,max-charge-voltage = <8700000>;
+-		ti,max-input-voltage = <20000000>;
+ 		ti,max-input-current = <2000000>;
+-		ti,input-current-sdp = <2000000>;
+-		ti,input-current-dcp = <2000000>;
+-		ti,input-current-cdp = <2000000>;
+ 		ti,input-current-dc = <2000000>;
+-		ti,minimum-sys-voltage = <6150000>;
+-		ti,otg-voltage = <5000000>;
+-		ti,otg-current = <2000000>;
+-		ti,input-current = <2000000>;
+-		pd-charge-only = <0>;
+ 		board-version = <2>;
+ 		status = "okay";
+ 	};
+@@ -827,6 +817,7 @@
+ 	smart_battery@0b {
+ 		compatible = "sbs,sbs-battery";
+ 		reg = <0x0b>;
++		power-supplies = <&w603e_charger>;
+ 		sbs,i2c-retry-count = <2>;
+ 		sbs,poll-retry-count = <10>;
+ 		status = "okay";

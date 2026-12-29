@@ -1,0 +1,16 @@
+888639a18354093c289ed1de95e75f927fb6979a3433b733eb2e9d9a8347b02e  libegl-dev.deb  pool/main/libg/libglvnd/libegl-dev_1.7.0-1+b2_arm64.deb
+0597b9a8eb74e0f7b63772f659e3b539cb95d1483f00d9c97682ef81db42345a  libgl-dev.deb  pool/main/libg/libglvnd/libgl-dev_1.7.0-1+b2_arm64.deb
+68452567d4c72c538b53b0092a1bd955dd4c5e6949b883e3024b3e65dbe88553  libglvnd-core-dev.deb  pool/main/libg/libglvnd/libglvnd-core-dev_1.7.0-1+b2_arm64.deb
+2dd366ac2da670dba3dfc7ed9569ff8821c06c1eb71ab2456159dae2e7868466  libglx-dev.deb  pool/main/libg/libglvnd/libglx-dev_1.7.0-1+b2_arm64.deb
+ba2433387d9118e4d32fd2ded50ebfc36af980354c21a62c74b0fd993f014fe8  libkf6config-dev.deb  pool/main/k/kf6-kconfig/libkf6config-dev_6.13.0-2_arm64.deb
+35950bd095eb669f38ef20706a686bef805d8700de4240919b45de26fbedbe97  libkf6coreaddons-dev.deb  pool/main/k/kf6-kcoreaddons/libkf6coreaddons-dev_6.13.0-1_arm64.deb
+b0a6062e9e5d3759e0e61968b08bbfd785572c579fbc76832976158c4a198f5e  libkf6i18n-dev.deb  pool/main/k/kf6-ki18n/libkf6i18n-dev_6.13.0-1_arm64.deb
+afff18839ddaf577d960e2305a97bf7411703bad4ef7df7520b57cfe4cb88c8c  libkf6package-dev.deb  pool/main/k/kf6-kpackage/libkf6package-dev_6.13.0-1_arm64.deb
+c232e84b283d2e708ae49cf75a9e45a047e416f4f7758c1db7bbe72f65ecc723  libkf6windowsystem-dev.deb  pool/main/k/kf6-kwindowsystem/libkf6windowsystem-dev_6.13.0-2_arm64.deb
+6b88b1f75df50dbf23a7accce3c10b48c0cb809478ec37aefd4824bed0f31e58  libkscreen-dev.deb  pool/main/libk/libkscreen/libkscreen-dev_6.3.4-1_arm64.deb
+402bdfb8005e55dd83431ce4a4ea9fdeae481da3f636d95450a0a9b79c2a5987  liblayershellqtinterface-dev.deb  pool/main/l/layer-shell-qt/liblayershellqtinterface-dev_6.3.4-1_arm64.deb
+8e1c203a1ba52e927c86c0d516ce22404f09fd871805ac0fb11769a17352c287  libopengl-dev.deb  pool/main/libg/libglvnd/libopengl-dev_1.7.0-1+b2_arm64.deb
+a4bbe2cb93cc181ea694f0a1ddc109de6f83db2d935f41d235df1a0229f543fd  libplasma-dev.deb  pool/main/libp/libplasma/libplasma-dev_6.3.5-1_arm64.deb
+458de4f6089e04acfd65a5df67ba52265841f24432cd10c8263b091df0144f50  qt6-base-dev-tools.deb  pool/main/q/qt6-base/qt6-base-dev-tools_6.8.2+dfsg-9+deb13u2_arm64.deb
+bf6d095482ad0ff8f805c0d3749d5c3d63f6b97a14d3c56e2111d5df6de1caa6  qt6-base-dev.deb  pool/main/q/qt6-base/qt6-base-dev_6.8.2+dfsg-9+deb13u2_arm64.deb
+e3d9d9240d3f172516fb58b0fa5ec794d51de19a5b017734fb12fc914719f296  qt6-declarative-dev.deb  pool/main/q/qt6-declarative/qt6-declarative-dev_6.8.2+dfsg-7_arm64.deb

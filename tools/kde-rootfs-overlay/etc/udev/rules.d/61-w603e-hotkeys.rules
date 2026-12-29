@@ -1,0 +1,8 @@
+# W603E V2: only the internal ITE Consumer Control interface on USB host1.
+# Fn-row icons: F1 unused, F6/F11 Settings, F9 battery OSD, F10 display OSD.
+# Leave the regular keyboard, F5, volume, brightness and touchpad untouched.
+ACTION=="add|change", SUBSYSTEM=="input", KERNEL=="event*", DEVPATH=="*/fd000000.usb/*", \
+  ATTRS{id/vendor}=="048d", ATTRS{id/product}=="8910", ATTRS{name}=="ITE Tech. Inc. ITE Device(8910) Consumer Control", \
+  ENV{KEYBOARD_KEY_c0186}="reserved", ENV{KEYBOARD_KEY_c0187}="config", \
+  ENV{KEYBOARD_KEY_c0188}="prog1", ENV{KEYBOARD_KEY_c0190}="switchvideomode", \
+  ENV{KEYBOARD_KEY_c018c}="config", RUN{builtin}+="keyboard"

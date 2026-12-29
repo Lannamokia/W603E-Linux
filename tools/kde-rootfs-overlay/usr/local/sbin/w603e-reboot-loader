@@ -1,0 +1,18 @@
+#!/usr/bin/python3
+import ctypes, os, subprocess, sys
+if os.geteuid() != 0:
+    sys.stderr.write("must run as root\n")
+    sys.exit(1)
+# RESTART2 bypasses systemd's ExecStop. Do not disconnect a USB drive.
+if os.path.exists('/run/w603e-usb-host.forced'):
+    subprocess.run(['/usr/local/sbin/w603e-usb-host', 'release'], check=True)
+os.sync()
+libc = ctypes.CDLL("libc.so.6", use_errno=True)
+libc.syscall.restype = ctypes.c_long
+libc.syscall.argtypes = [ctypes.c_long, ctypes.c_int, ctypes.c_int, ctypes.c_uint, ctypes.c_char_p]
+# arm64 SYS_reboot = 142, LINUX_REBOOT_CMD_RESTART2 = 0xA1B2C3D4
+rc = libc.syscall(142, 0xfee1dead, 672274793, 0xA1B2C3D4, b"loader")
+if rc != 0:
+    err = ctypes.get_errno()
+    sys.stderr.write("reboot(loader) failed: rc=%d errno=%d\n" % (rc, err))
+    sys.exit(1)

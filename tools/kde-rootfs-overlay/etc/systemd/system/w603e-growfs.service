@@ -1,0 +1,12 @@
+[Unit]
+Description=Grow root filesystem to fill the eMMC rootfs partition
+After=local-fs.target
+Wants=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/w603e-growfs.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

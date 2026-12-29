@@ -1,0 +1,9 @@
+# NAME	Relative path
+package-file	package-file
+parameter	parameter.txt
+bootloader	MiniLoaderAll.bin
+uboot	uboot.img
+misc	misc.img
+resource	resource.img
+boot	boot.img
+rootfs	rootfs.img

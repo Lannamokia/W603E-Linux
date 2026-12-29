@@ -1,0 +1,8 @@
+#!/bin/sh
+# Opt in a single additional X11 client without changing the desktop session.
+if [ "$#" -eq 0 ]; then
+    echo 'Usage: w603e-x11-run PROGRAM [ARG ...]' >&2
+    exit 2
+fi
+export DRI_PRIME=platform-fde60000_gpu
+exec "$@"

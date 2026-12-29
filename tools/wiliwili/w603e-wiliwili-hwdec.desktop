@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=wiliwili 硬解助手
+Name[en]=wiliwili Hardware Decoding
+Comment=检查 FFmpeg 兼容性并为 wiliwili 开启 Rockchip 硬件解码
+Exec=/usr/local/bin/w603e-wiliwili-hwdec
+Icon=video-x-generic
+Terminal=false
+Categories=AudioVideo;Video;
+StartupNotify=true

@@ -1,0 +1,1 @@
+LIBAVCODEC_62 { global: avcodec_open2; local: *; };

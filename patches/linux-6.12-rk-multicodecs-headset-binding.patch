@@ -1,0 +1,14 @@
+diff --git a/Documentation/devicetree/bindings/sound/rockchip,multicodecs.txt b/Documentation/devicetree/bindings/sound/rockchip,multicodecs.txt
+index 51bc05847..633dca8cf 100644
+--- a/Documentation/devicetree/bindings/sound/rockchip,multicodecs.txt
++++ b/Documentation/devicetree/bindings/sound/rockchip,multicodecs.txt
+@@ -14,6 +14,9 @@ Optional properties:
+ 			      otherwise the local slave card can be probed.
+ - rockchip,audio-routing : sound card dapm routing.
+ - hp-det-gpio : headphone detect gpio.
++- headset-ctl-gpios : external headset microphone bias enable. Requires
++  hp-det-gpio and a dedicated adc-detect channel without a key map. Bias is
++  enabled for detection and remains on only for a headset with a microphone.
+ - io-channels : headset mic/key detect adc channel.
+ - io-channel-names : headset mic/key adc channel name.
+ - spk-con-gpio : speaker enable/disabled gpio.

@@ -1,0 +1,3 @@
+ac9c8b74477d82a77df87b5fd623320837f5116a59c7ab56692cf81c585ee011  usr/share/alsa/ucm2/conf.d/simple-card/rockchip,pdm-mic-array.conf
+7d428545edded3b5a0994bfe1376ec0d8b1fe1abaf093e435aba35360981f71b  usr/share/alsa/ucm2/Rockchip/pdm-w603e/HiFi.conf
+87a4b1e94552977ad20d1a8c820042250aa275bb10e8db1547d045a27b535ceb  etc/wireplumber/wireplumber.conf.d/61-w603e-pdm.conf

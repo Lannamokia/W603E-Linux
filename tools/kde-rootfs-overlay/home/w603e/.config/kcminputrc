@@ -1,0 +1,11 @@
+[Libinput][1165][35088][ITE Tech. Inc. ITE Device(8910) Touchpad]
+DisableWhileTyping=true
+NaturalScroll=true
+TapToClick=true
+TapAndDrag=true
+
+[Libinput][Defaults]
+DisableWhileTyping=true
+NaturalScroll=true
+TapToClick=true
+TapAndDrag=true

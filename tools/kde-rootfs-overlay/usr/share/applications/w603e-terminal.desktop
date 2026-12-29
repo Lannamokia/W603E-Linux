@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Terminal (Konsole)
+Name[zh_CN]=终端 (Konsole)
+Comment=Wayland terminal
+Exec=konsole
+Icon=utilities-terminal
+Categories=System;TerminalEmulator;
+Terminal=false

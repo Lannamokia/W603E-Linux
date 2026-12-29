@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Battery Status
+Name[zh_CN]=电量状态
+Icon=battery
+Exec=/usr/local/bin/w603e-battery
+Terminal=false
+StartupNotify=false
+OnlyShowIn=KDE;
+Categories=System;
+X-KDE-Shortcuts=Launch (1)

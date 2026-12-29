@@ -1,0 +1,133 @@
+--- a/rockchip_drv_video.c
++++ b/rockchip_drv_video.c
+@@ -103,6 +103,7 @@
+ 
+     /* H.264 state for SPS/PPS reconstruction */
+     VAPictureParameterBufferH264 last_pp;
++    VAIQMatrixBufferH264 iq, last_iq;
+     bool         sps_sent;
+     int          pps_l0_def, pps_l1_def;   /* num_ref_idx_lX_default_active_minus1 */
+ 
+@@ -616,6 +617,7 @@
+ 
+     c->render_target = render_target;
+     c->n_pending     = 0;
++    memset(&c->iq, 0, sizeof(c->iq));
+ 
+     /* Reset surface state for this decode cycle.  pvptr/prime_fd are kept
+      * intact so ExportSurfaceHandle always returns a valid fd (the previous
+@@ -642,6 +644,10 @@
+         c->pending[c->n_pending++] = buffers[i];
+         /* Snapshot VAPictureParameterBufferH264 immediately */
+         RKBuffer *b = buffer_by_id(d, buffers[i]);
++        if (b && b->type == VAIQMatrixBufferType && c->coding == MPP_VIDEO_CodingAVC) {
++            if (b->size < sizeof(c->iq) || !b->data) return VA_STATUS_ERROR_INVALID_BUFFER;
++            memcpy(&c->iq, b->data, offsetof(VAIQMatrixBufferH264, va_reserved));
++        }
+         if (b && b->type == VAPictureParameterBufferType &&
+             c->coding == MPP_VIDEO_CodingAVC) {
+             memcpy(&c->last_pp, b->data,
+@@ -796,8 +802,9 @@
+ 
+     /* SPS + PPS before every IDR (or first frame); PPS again whenever the
+      * learned defaults change */
+-    if (is_idr || !c->sps_sent || pps_changed) {
+-        uint8_t hdr[512];
++    bool iq_changed = memcmp(&c->iq, &c->last_iq, sizeof(c->iq)) != 0;
++    if (is_idr || !c->sps_sent || pps_changed || iq_changed) {
++        uint8_t hdr[2052];
+         int n;
+         if (is_idr || !c->sps_sent) {
+             n = h264_write_sps(hdr, sizeof(hdr), &c->last_pp,
+@@ -805,8 +812,11 @@
+             if (n > 0) { PKT_APPEND(hdr, (size_t)n); }
+         }
+ 
+-        n = h264_write_pps(hdr, sizeof(hdr), &c->last_pp, l0_def, l1_def);
+-        if (n > 0) { PKT_APPEND(hdr, (size_t)n); }
++        n = h264_write_pps(hdr, sizeof(hdr), &c->last_pp, l0_def, l1_def, &c->iq);
++        if (n <= 0) { free(pkt_data); return VA_STATUS_ERROR_DECODING_ERROR; }
++        PKT_APPEND(hdr, (size_t)n);
++        c->last_iq = c->iq;
++        if (iq_changed) LOG("AVC: updated IQ, PPS bytes=%d", n);
+ 
+         if (pps_changed)
+             LOG("do_h264_decode: PPS num_ref_idx defaults l0=%d l1=%d", l0_def, l1_def);
+--- a/h264.c
++++ b/h264.c
+@@ -121,11 +121,43 @@
+     return (int)(4 + ep);
+ }
+ 
++/* VA carries the resolved scaling lists in raster order. Signal them in
++ * the PPS (including lists inherited from the original SPS) because MPP
++ * sees our reconstructed SPS, not the source SPS. H.264 7.3.2.1.1. */
++static void write_scaling_list(BSWriter *bs, const uint8_t *matrix, int dim)
++{
++    int last = 8;
++    bs_write1(bs, 1);
++    for (int diag = 0; diag < dim * 2 - 1; diag++) {
++        int lo = diag >= dim ? diag - dim + 1 : 0;
++        int hi = diag < dim ? diag : dim - 1;
++        for (int i = lo; i <= hi; i++) {
++            int y = (diag & 1) ? i : diag - i;
++            int value = matrix[y * dim + (diag - y)];
++            int delta = (value - last + 384) % 256 - 128;
++            bs_write_se(bs, delta);
++            last = value;
++        }
++    }
++}
++
+ int h264_write_pps(uint8_t *buf, size_t buf_size,
+                    const VAPictureParameterBufferH264 *pp,
+-                   int l0_default_minus1, int l1_default_minus1)
++                   int l0_default_minus1, int l1_default_minus1,
++                   const VAIQMatrixBufferH264 *iq)
+ {
+-    uint8_t raw[256];
++    // 224 coefficients at up to 17 bits each, plus PPS syntax.
++    uint8_t raw[1024];
++    const int lists = pp->pic_fields.bits.transform_8x8_mode_flag ? 8 : 6;
++    int nonflat = 0, valid = 1;
++    for (int i = 0; i < lists; i++) {
++        const uint8_t *m = i < 6 ? iq->ScalingList4x4[i] : iq->ScalingList8x8[i-6];
++        for (int j = 0; j < (i < 6 ? 16 : 64); j++) {
++            valid &= m[j] != 0;
++            nonflat |= m[j] != 16;
++        }
++    }
++    const int scaling = valid && nonflat && pp->seq_fields.bits.chroma_format_idc == 1;
+     BSWriter bs;
+     bs_init(&bs, raw, sizeof(raw));
+ 
+@@ -156,10 +188,15 @@
+     bs_write(&bs, pp->pic_fields.bits.redundant_pic_cnt_present_flag, 1);
+ 
+     /* More-data present if high-profile extensions needed */
+-    if (pp->pic_fields.bits.transform_8x8_mode_flag ||
++    if (scaling || pp->pic_fields.bits.transform_8x8_mode_flag ||
+         pp->second_chroma_qp_index_offset != pp->chroma_qp_index_offset) {
+         bs_write(&bs, pp->pic_fields.bits.transform_8x8_mode_flag, 1);
+-        bs_write(&bs, 0, 1); /* pic_scaling_matrix_present_flag = 0 */
++        bs_write1(&bs, scaling);
++        if (scaling) {
++            for (int i = 0; i < 6; i++) write_scaling_list(&bs, iq->ScalingList4x4[i], 4);
++            if (lists == 8)
++                for (int i = 0; i < 2; i++) write_scaling_list(&bs, iq->ScalingList8x8[i], 8);
++        }
+         bs_write_se(&bs, pp->second_chroma_qp_index_offset);
+     }
+ 
+--- a/h264.h
++++ b/h264.h
+@@ -16,7 +16,8 @@
+ 
+ int h264_write_pps(uint8_t *buf, size_t buf_size,
+                    const VAPictureParameterBufferH264 *pp,
+-                   int l0_default_minus1, int l1_default_minus1);
++                   int l0_default_minus1, int l1_default_minus1,
++                   const VAIQMatrixBufferH264 *iq);
+ 
+ /* num_ref_idx_active_override_flag of a slice NAL (header byte included):
+  * 0 or 1, or -1 for I/SI slices, non-slice NALs and parse errors. */

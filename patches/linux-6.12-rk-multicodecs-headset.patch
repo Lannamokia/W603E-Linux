@@ -1,0 +1,117 @@
+diff --git a/sound/soc/rockchip/rockchip_multicodecs.c b/sound/soc/rockchip/rockchip_multicodecs.c
+index a808707c5..b2f8c2af4 100644
+--- a/sound/soc/rockchip/rockchip_multicodecs.c
++++ b/sound/soc/rockchip/rockchip_multicodecs.c
+@@ -63,6 +63,7 @@ struct multicodecs_data {
+ 	struct gpio_desc *hp_ctl_gpio;
+ 	struct gpio_desc *spk_ctl_gpio;
+ 	struct gpio_desc *hp_det_gpio;
++	struct gpio_desc *headset_ctl_gpio;
+ 	struct iio_channel *adc;
+ 	struct extcon_dev *extcon;
+ 	struct delayed_work handler;
+@@ -223,6 +224,33 @@ static int mc_keys_load_keymap(struct device *dev,
+ 	return 0;
+ }
+ 
++/* Some jacks need external bias before the ADC can distinguish TRS and TRRS. */
++static void mc_detect_biased_headset(struct multicodecs_data *mc_data)
++{
++	struct snd_soc_jack *jack = mc_data->jack_headset;
++	int adc, type = 0;
++
++	if (gpiod_get_value_cansleep(mc_data->hp_det_gpio) > 0) {
++		gpiod_set_value_cansleep(mc_data->headset_ctl_gpio, 1);
++		/* Let the bias settle before sampling, then recheck insertion. */
++		msleep(200);
++		type = SND_JACK_HEADPHONE;
++		if (iio_read_channel_processed(mc_data->adc, &adc) >= 0 &&
++		    snd_soc_jack_get_type(jack, adc) == SND_JACK_HEADSET)
++			type = SND_JACK_HEADSET;
++		if (gpiod_get_value_cansleep(mc_data->hp_det_gpio) <= 0)
++			type = 0;
++	}
++
++	snd_soc_jack_report(jack, type, SND_JACK_HEADSET);
++	extcon_set_state_sync(mc_data->extcon, EXTCON_JACK_HEADPHONE,
++			      type & SND_JACK_HEADPHONE);
++	extcon_set_state_sync(mc_data->extcon, EXTCON_JACK_MICROPHONE,
++			      type & SND_JACK_MICROPHONE);
++	if (type != SND_JACK_HEADSET)
++		gpiod_set_value_cansleep(mc_data->headset_ctl_gpio, 0);
++}
++
+ static void adc_jack_handler(struct work_struct *work)
+ {
+ 	struct multicodecs_data *mc_data = container_of(to_delayed_work(work),
+@@ -234,6 +262,11 @@ static void adc_jack_handler(struct work_struct *work)
+ 	/* Reset unplugging flag before processing jack state */
+ 	mc_data->headset_unplugging = false;
+ 
++	if (mc_data->headset_ctl_gpio) {
++		mc_detect_biased_headset(mc_data);
++		return;
++	}
++
+ 	if (!gpiod_get_value(mc_data->hp_det_gpio)) {
+ 		snd_soc_jack_report(jack_headset, 0, SND_JACK_HEADSET);
+ 		extcon_set_state_sync(mc_data->extcon,
+@@ -925,9 +958,11 @@ static int rk_multicodecs_probe(struct platform_device *pdev)
+ 		mc_data->adc = NULL;
+ 		dev_warn(&pdev->dev, "Has no ADC channel\n");
+ 	} else {
+-		ret = rk_multicodecs_probe_keys(pdev, mc_data);
+-		if (ret)
+-			dev_warn(&pdev->dev, "Has no input keys\n");
++		if (device_get_child_node_count(&pdev->dev)) {
++			ret = rk_multicodecs_probe_keys(pdev, mc_data);
++			if (ret)
++				dev_warn(&pdev->dev, "Has no input keys\n");
++		}
+ 		headset_extcon_cable[cable++] = EXTCON_JACK_MICROPHONE;
+ 	}
+ 
+@@ -948,6 +983,16 @@ static int rk_multicodecs_probe(struct platform_device *pdev)
+ 	mc_data->hp_det_gpio = devm_gpiod_get_optional(&pdev->dev, "hp-det", GPIOD_IN);
+ 	if (IS_ERR(mc_data->hp_det_gpio))
+ 		return PTR_ERR(mc_data->hp_det_gpio);
++	mc_data->headset_ctl_gpio = devm_gpiod_get_optional(&pdev->dev, "headset-ctl",
++							  GPIOD_OUT_LOW);
++	if (IS_ERR(mc_data->headset_ctl_gpio))
++		return PTR_ERR(mc_data->headset_ctl_gpio);
++	if (mc_data->headset_ctl_gpio && (!mc_data->adc || !mc_data->hp_det_gpio ||
++					  gpiod_to_irq(mc_data->hp_det_gpio) < 0 ||
++					  mc_data->codec_hp_det || mc_data->poller))
++		return dev_err_probe(&pdev->dev, -EINVAL,
++				     "Headset bias requires jack GPIO and dedicated ADC\n");
++
+ 	if (gpiod_to_irq(mc_data->hp_det_gpio) >= 0) {
+ 		headset_extcon_cable[cable++] = EXTCON_JACK_HEADPHONE;
+ 		card->resume_post = &rk_multicodecs_resume_post;
+@@ -988,14 +1033,10 @@ static void rk_multicodec_remove(struct platform_device *pdev)
+ {
+ 	struct multicodecs_data *mc_data = platform_get_drvdata(pdev);
+ 
++	if (mc_data->headset_ctl_gpio)
++		disable_irq(gpiod_to_irq(mc_data->hp_det_gpio));
+ 	cancel_delayed_work_sync(&mc_data->handler);
+-}
+-
+-static void rk_multicodec_shutdown(struct platform_device *pdev)
+-{
+-	struct multicodecs_data *mc_data = platform_get_drvdata(pdev);
+-
+-	cancel_delayed_work_sync(&mc_data->handler);
++	gpiod_set_value_cansleep(mc_data->headset_ctl_gpio, 0);
+ }
+ 
+ static const struct of_device_id rockchip_multicodecs_of_match[] = {
+@@ -1008,7 +1049,7 @@ MODULE_DEVICE_TABLE(of, rockchip_multicodecs_of_match);
+ static struct platform_driver rockchip_multicodecs_driver = {
+ 	.probe = rk_multicodecs_probe,
+ 	.remove = rk_multicodec_remove,
+-	.shutdown = rk_multicodec_shutdown,
++	.shutdown = rk_multicodec_remove,
+ 	.driver = {
+ 		.name = DRV_NAME,
+ 		.pm = &snd_soc_pm_ops,

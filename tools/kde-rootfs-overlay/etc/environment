@@ -1,0 +1,16 @@
+# Input method (fcitx5)
+GTK_IM_MODULE=fcitx
+QT_IM_MODULE=fcitx
+XMODIFIERS=@im=fcitx
+SDL_IM_MODULE=fcitx
+
+# Wayland KDE with Rockchip libmali (EGL/GLES, no desktop GL):
+# KWin uses OpenGL ES backend; Qt Quick apps use software SHM rendering
+KWIN_COMPOSE=O2ES
+QT_QUICK_BACKEND=software
+QT_WAYLAND_DISABLE_HW_INTEGRATION=1
+
+# Rockchip VPU video decode: rockchip_vaapi -> librockchip_mpp (/dev/mpp_service)
+LIBVA_DRIVER_NAME=rockchip
+LIBVA_DRIVERS_PATH=/usr/lib/aarch64-linux-gnu/dri
+QT_XCB_GL_INTEGRATION=none

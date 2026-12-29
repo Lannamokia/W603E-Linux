@@ -1,0 +1,193 @@
+--- a/drivers/phy/phy-rockchip-naneng-edp.c
++++ b/drivers/phy/phy-rockchip-naneng-edp.c
+@@ -14,6 +14,9 @@
+ #include <linux/bitfield.h>
+ #include <linux/iopoll.h>
+ 
++/* Set by ZTE EDID parser when the panel is BOE-NV140WUM-N44/N2530 */
++extern int zte_edp_panel_choose7;
++
+ #define EDP_PHY_GRF_CON0		0x0000
+ #define EDP_PHY_TX_IDLE			GENMASK(11, 8)
+ #define EDP_PHY_TX_PD			GENMASK(7, 4)
+@@ -69,6 +72,8 @@
+ struct rockchip_edp_phy {
+ 	struct regmap *grf;
+ 	struct udevice *dev;
++	bool edp_phy_set;
++	bool edp_phy_set_v2_v3_v5;
+ };
+ 
+ static inline int rockchip_grf_write(struct regmap *grf, uint reg, uint mask,
+@@ -149,11 +154,27 @@
+ static int rockchip_edp_phy_set_voltages(struct rockchip_edp_phy *edpphy,
+ 					 struct phy_configure_opts_dp *dp)
+ {
+-
+ 	u8 lane;
+ 
+-	for (lane = 0; lane < dp->lanes; lane++)
++	for (lane = 0; lane < dp->lanes; lane++) {
++		/*
++		 * ZTE panel workaround, ported from original W603E U-Boot:
++		 *  - edp_phy_set:              V1/V4 panels use voltage=2, pre=1
++		 *  - edp_phy_set_v2_v3_v5:     V2/V3/V5 panels use voltage=2, pre=0
++		 *                              when the EDID panel is N44 or N2530
++		 */
++		if (edpphy->edp_phy_set) {
++			printf("zte edp_set_voltage = true ,V1 and V4 set edp voltage\n");
++			dp->voltage[lane] = 2;
++			dp->pre[lane] = 1;
++		}
++		if (edpphy->edp_phy_set_v2_v3_v5 && zte_edp_panel_choose7) {
++			dp->voltage[lane] = 2;
++			dp->pre[lane] = 0;
++			printf("v2 v3 v5 choose 7, n44 n2530\n");
++		}
+ 		rockchip_edp_phy_set_voltage(edpphy, dp, lane);
++	}
+ 
+ 	return 0;
+ }
+@@ -400,6 +421,13 @@
+ 
+ 	edpphy->dev = dev;
+ 
++	edpphy->edp_phy_set = dev_read_bool(dev, "edp_phy_set");
++	if (edpphy->edp_phy_set)
++		printf("edp_phy_set\nzte need set edp voltage \n");
++	edpphy->edp_phy_set_v2_v3_v5 = dev_read_bool(dev, "edp_phy_set_v2_v3_v5");
++	if (edpphy->edp_phy_set_v2_v3_v5)
++		printf("edp_phy_set_v2_v3_v5\nzte v2 v3 v5 need set edp voltage \n");
++
+ 	return 0;
+ }
+ 
+--- a/drivers/video/drm/analogix_dp.c
++++ b/drivers/video/drm/analogix_dp.c
+@@ -717,6 +717,79 @@
+ 	return 0;
+ }
+ 
++/* Set when the EDID panel is BOE-NV140WUM-N44 or GX-KD140N2530 */
++int zte_edp_panel_choose7;
++
++static void zte_edp_append_name(const char *name)
++{
++	char arg[64];
++
++	snprintf(arg, sizeof(arg), "edp_name=%s", name);
++	env_update("bootargs", arg);
++}
++
++static void zte_edp_parse_edid(const unsigned char *edid)
++{
++	int i;
++	char str[14];
++
++	for (i = 0; i < 4; i++) {
++		const unsigned char *d = edid + 54 + i * 18;
++		int j;
++
++		if (d[0] || d[1] || d[2])
++			continue;
++		if (d[3] != 0xFE && d[3] != 0xFC)
++			continue;
++
++		memcpy(str, d + 5, 13);
++		str[13] = '\0';
++		for (j = 12; j >= 0; j--) {
++			if (str[j] == '\n' || str[j] == '\r' || str[j] == ' ')
++				str[j] = '\0';
++			else
++				break;
++		}
++
++		if (d[3] == 0xFE) {
++			printf("Monitor ID: %s\n", str);
++			if (strstr(str, "N61")) {
++				zte_edp_append_name("BOE-N61");
++			} else if (strstr(str, "N66")) {
++				zte_edp_append_name("BOE-N66");
++			} else if (strstr(str, "N1930")) {
++				zte_edp_append_name("guoxian-30NK");
++			} else if (strstr(str, "N44")) {
++				zte_edp_append_name("BOE-NV140WUM-N44");
++				zte_edp_panel_choose7 = 1;
++				printf("N44\n");
++			} else if (strstr(str, "N1630")) {
++				zte_edp_append_name("GX-KD140N16-30NM");
++			} else if (strstr(str, "N2630")) {
++				zte_edp_append_name("GX-KD140N2630");
++			} else if (strstr(str, "N2530")) {
++				zte_edp_append_name("GX-KD140N2530");
++				zte_edp_panel_choose7 = 1;
++				printf("N2530\n");
++			} else if (strstr(str, "KD140N2330A")) {
++				zte_edp_append_name("GX-KD140N2330A01");
++			} else if (strstr(str, "MLAF140FA21")) {
++				zte_edp_append_name("HUAYING-MLAF140FA21");
++			} else if (strstr(str, "F140J50-401")) {
++				zte_edp_append_name("ouling-F140J50-401");
++			}
++		} else {
++			printf("Monitor name: %s\n", str);
++			if (strstr(str, "6942D")) {
++				if (strstr(str, "H"))
++					zte_edp_append_name("DJ-6942D-H-72color");
++				else
++					zte_edp_append_name("DJ-6942D-45color");
++			}
++		}
++	}
++}
++
+ static int analogix_dp_handle_edid(struct analogix_dp_device *dp)
+ {
+ 	u8 buf[12];
+@@ -742,6 +815,9 @@
+ 			break;
+ 	}
+ 
++	if (!retval)
++		zte_edp_parse_edid(dp->edid);
++
+ 	return retval;
+ }
+ 
+--- a/include/configs/rockchip-common.h
++++ b/include/configs/rockchip-common.h
+@@ -105,10 +105,10 @@
+ #endif
+ 
+ #define BOOT_TARGET_DEVICES(func) \
++	BOOT_TARGET_USB(func) \
+ 	BOOT_TARGET_MMC(func) \
+ 	BOOT_TARGET_MTD(func) \
+ 	BOOT_TARGET_RKNAND(func) \
+-	BOOT_TARGET_USB(func) \
+ 	BOOT_TARGET_PXE(func) \
+ 	BOOT_TARGET_DHCP(func)
+ 
+--- a/include/configs/evb_rk3568.h
++++ b/include/configs/evb_rk3568.h
+@@ -20,7 +20,18 @@
+ #define CONFIG_SYS_MMC_ENV_DEV		0
+ 
+ #undef CONFIG_BOOTCOMMAND
+-#define CONFIG_BOOTCOMMAND RKIMG_BOOTCOMMAND
++/*
++ * Prefer booting from an external USB storage device (extlinux/FIT),
++ * then fall back to the on-board storage (Android/FIT/rkp).
++ */
++#define CONFIG_BOOTCOMMAND \
++	"setenv devnum 0; run bootcmd_usb0;" \
++	"run rkimg_bootdev;" \
++	"boot_android ${devtype} ${devnum};" \
++	"boot_fit;" \
++	"bootrkp;" \
++	"run distro_bootcmd;"
++
+ 
+ #ifdef CONFIG_USB_FUNCTION_DFU
+ #define CONFIG_SET_DFU_ALT_INFO

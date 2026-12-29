@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=显示：扩展模式（外接 4K）
+Comment=W603E 显示模式切换
+Exec=/usr/local/bin/w603e-display extend4k
+Icon=video-display
+Terminal=false
+Categories=Settings;System;

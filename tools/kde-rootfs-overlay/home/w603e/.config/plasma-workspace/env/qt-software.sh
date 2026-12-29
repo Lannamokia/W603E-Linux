@@ -1,0 +1,4 @@
+export KWIN_COMPOSE=O2ES
+export QT_QUICK_BACKEND=software
+export QT_WAYLAND_DISABLE_HW_INTEGRATION=1
+export QT_QPA_PLATFORM=wayland

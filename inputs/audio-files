@@ -1,0 +1,5 @@
+usr/share/alsa/ucm2/conf.d/rockchip-hdmi/rockchip-hdmi.conf
+usr/share/alsa/ucm2/Rockchip/hdmi-w603e/HiFi.conf
+etc/wireplumber/wireplumber.conf.d/60-w603e-audio.conf
+usr/share/alsa/ucm2/Rockchip/rk809-w603e/HiFi.conf
+usr/share/alsa/ucm2/conf.d/rockchip-rk809/rockchip-rk809.conf

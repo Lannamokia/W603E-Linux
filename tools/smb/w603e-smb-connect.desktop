@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=连接 SMB 共享
+Name[en]=Connect to SMB Share
+Comment=使用 NAS 账号连接网络文件夹并在 Dolphin 中打开
+Exec=/usr/bin/w603e-smb-connect
+Icon=folder-remote
+Terminal=false
+Categories=Network;FileTransfer;
+Keywords=SMB;NAS;Samba;共享;网络文件夹;飞牛;
+StartupNotify=true

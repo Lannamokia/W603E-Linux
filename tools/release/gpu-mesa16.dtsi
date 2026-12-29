@@ -1,0 +1,25 @@
+
+/* Panfrost requests case-sensitive IRQ names and an optional "bus" clock. */
+&gpu {
+	compatible = "arm,mali-bifrost";
+	interrupt-names = "gpu", "mmu", "job";
+	clock-names = "gpu", "bus";
+	mali-supply = <&vdd_gpu>;
+	status = "okay";
+};
+
+/* The BSP selects bins in kbase. Generic OPP rejects every tagged entry
+ * without that selection. Use RK3568 nominal voltages only, not J/M bins
+ * or any undervolted Lx / overdrive settings, on this W603E V2. */
+&gpu_opp_table {
+	/delete-property/ rockchip,supported-hw;
+	opp-200000000 { /delete-property/ opp-supported-hw; };
+	opp-300000000 { /delete-property/ opp-supported-hw; };
+	opp-400000000 { /delete-property/ opp-supported-hw; };
+	opp-600000000 { /delete-property/ opp-supported-hw; };
+	opp-700000000 { /delete-property/ opp-supported-hw; };
+	opp-800000000 { /delete-property/ opp-supported-hw; };
+	opp-j-600000000 { status = "disabled"; };
+	opp-j-od-800000000 { status = "disabled"; };
+	opp-m-800000000 { status = "disabled"; };
+};

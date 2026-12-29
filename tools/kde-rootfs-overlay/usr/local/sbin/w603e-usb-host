@@ -1,0 +1,120 @@
+#!/usr/bin/python3
+"""W603E V2: use the download port for USB peripherals while Linux runs."""
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+
+PLATFORM = Path('/sys/bus/platform/devices')
+DWC = PLATFORM / 'fcc00000.usb'
+MODE = PLATFORM / 'fe8a0000.usb2-phy/otg_mode'
+UDC = Path('/sys/class/udc/fcc00000.usb')
+OWNED = Path('/run/w603e-usb-host.forced')
+
+
+def host_ready():
+    # Bus numbers change. A sysfs write alone does not prove that DWC3
+    # switched roles and registered its USB 2 root hub.
+    return any(p.read_text().strip() == '0002'
+               for p in DWC.glob('xhci-hcd.*/usb*/idProduct'))
+
+
+def wait_for(predicate):
+    for _ in range(50):
+        try:
+            if predicate():
+                return True
+        except FileNotFoundError:  # sysfs entries change during role switch
+            pass
+        time.sleep(0.1)
+    return False
+
+
+def release():
+    if not OWNED.exists() or MODE.read_text().strip() != 'host':
+        return
+    # Never pull the controller out from under a drive, even behind a hub.
+    if any(DWC.resolve() in p.resolve().parents for p in Path('/sys/class/block').iterdir()):
+        sys.exit('Eject and unplug the drive on the download port before switching to OTG')
+    MODE.write_text('otg\n')
+    if not wait_for(lambda: not host_ready() and UDC.exists()):
+        sys.exit('DWC3 did not return to device mode')
+    OWNED.unlink(missing_ok=True)
+    print('Restored automatic OTG on fcc00000.usb')
+
+
+def native_power_ready():
+    # The supply gets registered before probe has finished. Wait for the first
+    # successful ACOK sample; battery operation (online=0) is valid too.
+    supply = Path('/sys/class/power_supply/bq25700-charger')
+    dt = supply / 'device/of_node'
+    try:
+        return ((dt / 'compatible').read_bytes() == b'zte,w603e-v2-sc8886\0'
+                and (dt / 'board-version').read_bytes() == (2).to_bytes(4, 'big')
+                and (supply / 'model_name').read_text().strip() == 'SC8886'
+                and (supply / 'manufacturer').read_text().strip() == 'Southchip'
+                and (supply / 'online').read_text().strip() in ('0', '1'))
+    except OSError:
+        return False
+
+
+def prepare_power():
+    # These kernels use the same release without module versioning. Only #14
+    # needs (and may load) the separate USB0 power notifier.
+    release = Path('/proc/sys/kernel/osrelease').read_text().strip()
+    version = Path('/proc/sys/kernel/version').read_text().strip()
+    module = Path('/sys/module/w603e_usb0_power/initstate')
+    if release != '6.12.69-g470f9dccbdc4-dirty':
+        sys.exit('Unknown W603E kernel release; staying in OTG')
+    if version in ('#15 SMP Tue Dec 29 01:19:52 CST 2026',
+                   '#16 SMP Tue Dec 29 02:56:00 CST 2026'):
+        if not wait_for(native_power_ready) or module.exists():
+            sys.exit('Native W603E V2 SC8886 power policy not ready; staying in OTG')
+        return
+    if version != '#14 SMP Mon Dec 28 21:42:34 CST 2026':
+        sys.exit('USB0 host requires a known W603E #14, #15 or #16 kernel; staying in OTG')
+    if not module.exists():
+        if not wait_for(lambda: Path('/sys/class/power_supply/bq25700-charger').exists()):
+            sys.exit('BQ25703 not ready; staying in OTG')
+        subprocess.run(['/usr/sbin/insmod', '/usr/local/lib/w603e/w603e_usb0_power.ko'], check=True)
+    if not module.exists() or module.read_text().strip() != 'live':
+        sys.exit('USB0 power quirk not active; staying in OTG')
+
+
+def available():
+    return (MODE.read_text().strip() == 'otg' and not (UDC / 'function').read_text().strip()
+            and (UDC / 'state').read_text().strip() == 'not attached')
+
+
+def start():
+    if not wait_for(lambda: MODE.exists() and (host_ready() or (UDC / 'state').exists())):
+        sys.exit('W603E USB0 PHY or DWC3 not ready')
+    if host_ready():
+        print('USB0 is already a host; leaving it alone')
+        return
+    # Respect explicit peripheral mode, an active link and bound gadgets.
+    if not available():
+        print('USB0 is reserved for peripheral use; skipping host override')
+        return
+    prepare_power()
+    # Re-check after waiting for the charger, in case a gadget was bound meanwhile.
+    if not available():
+        return
+    OWNED.touch()
+    MODE.write_text('host\n')
+    if not wait_for(host_ready):
+        release()
+        sys.exit('No USB0 xHCI root hub after host request')
+    print('USB0 host ready: fcc00000.usb')
+
+
+if __name__ == '__main__':
+    if sys.argv[1:] not in (['start'], ['release']):
+        sys.exit('usage: w603e-usb-host start|release')
+    if b'zte,w603e-mh' not in Path('/proc/device-tree/compatible').read_bytes().split(b'\0'):
+        sys.exit('Unexpected board; refusing USB changes')
+    if sys.argv[1] == 'start':
+        start()
+    else:
+        release()

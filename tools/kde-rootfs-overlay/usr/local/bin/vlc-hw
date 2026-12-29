@@ -1,0 +1,8 @@
+#!/bin/sh
+export LIBVA_DRIVER_NAME=rockchip
+export LIBVA_DRIVERS_PATH=/usr/lib/aarch64-linux-gnu/dri
+export QT_QPA_PLATFORM=xcb
+export QT_XCB_GL_INTEGRATION=none
+export EGL_PLATFORM=wayland
+export LD_PRELOAD=/usr/local/lib/w603e-hevc-ps.so${LD_PRELOAD:+:$LD_PRELOAD}
+exec /usr/bin/vlc --avcodec-hw=vaapi --vout=xcb_x11 "$@"

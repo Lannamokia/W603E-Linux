@@ -1,0 +1,16 @@
+[Unit]
+Description=Set the local W603E desktop password before starting SDDM
+ConditionPathExists=/etc/w603e-setup-pending
+After=systemd-user-sessions.service w603e-usb-recover.service plymouth-quit-wait.service
+Before=sddm.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/w603e-first-login
+TimeoutStartSec=infinity
+StandardInput=tty-force
+StandardOutput=tty
+StandardError=tty
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes

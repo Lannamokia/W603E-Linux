@@ -1,0 +1,121 @@
+--- a/rockchip_drv_video.c
++++ b/rockchip_drv_video.c
+@@ -51,7 +51,7 @@
+ 
+ #include "h264.h"
+ #include <linux/dma-buf.h>
+-#include <dlfcn.h>
++#include "hevc.h"
+ #include "pixels.h"
+ 
+ /* ── logging ─────────────────────────────────────────────────── */
+@@ -109,10 +109,9 @@
+     bool         sps_sent;
+     int          pps_l0_def, pps_l1_def;   /* num_ref_idx_lX_default_active_minus1 */
+ 
+-    /* HEVC: VPS/SPS/PPS captured from FFmpeg by w603e-hevc-ps preload shim */
+-    uint8_t     *hevc_ps;
+-    size_t       hevc_ps_len;
+-    bool         hevc_ps_sent;
++    /* Last successfully submitted Chrome parameter sets, per VA context. */
++    uint8_t hevc_ps[8192];
++    size_t hevc_ps_len;
+ } RKContext;
+ 
+ typedef struct {
+@@ -234,7 +233,6 @@
+         c->mpi->reset(c->mpp);
+         mpp_destroy(c->mpp);
+     }
+-    free(c->hevc_ps);
+     memset(c, 0, sizeof(*c));
+ }
+ 
+@@ -869,19 +867,6 @@
+     }
+ }
+ 
+-static void hevc_load_ps(RKContext *c, const uint8_t *slice, size_t n)
+-{
+-    size_t (*get_ps)(const uint8_t *, size_t, uint8_t **) = dlsym(RTLD_DEFAULT, "w603e_vlc_ps");
+-    if (!get_ps) return;
+-    uint8_t *ps = NULL;
+-    size_t len = get_ps(slice, n, &ps);
+-    if (!len) return;
+-    free(c->hevc_ps);
+-    c->hevc_ps = ps;
+-    c->hevc_ps_len = len;
+-    LOG("hevc_load_ps: loaded %zu bytes of VPS/SPS/PPS", len);
+-}
+-
+ /* For VP9 / HEVC / AV1: slice data is already a complete coded picture */
+ static VAStatus do_generic_decode(RKContext *c, RKDriver *d)
+ {
+@@ -901,28 +886,33 @@
+ } while (0)
+ 
+     bool is_hevc = (c->coding == MPP_VIDEO_CodingHEVC);
+-    bool hevc_rap = false;
+-    bool have_slice = false;
+-    for (int i = 0; i < c->n_pending; i++) {
+-        RKBuffer *b = buffer_by_id(d, c->pending[i]);
+-        if (!b || b->type != VASliceDataBufferType) continue;
+-        if (!have_slice && b->data && b->size > 0) {
+-            const uint8_t *s = (const uint8_t *)b->data;
+-            unsigned nt = (s[0] >> 1) & 0x3F;
+-            hevc_rap = (nt >= 16 && nt <= 21);
+-            if (is_hevc && (hevc_rap || !c->hevc_ps_sent))
+-                hevc_load_ps(c, s, b->size);
+-            have_slice = true;
+-        }
+-    }
+-    if (is_hevc && have_slice) {
+-        if (!c->hevc_ps) { LOG("HEVC: missing parameter sets"); return VA_STATUS_ERROR_DECODING_ERROR; }
+-        if (c->hevc_ps && (hevc_rap || !c->hevc_ps_sent)) {
+-            PKT_APPEND(c->hevc_ps, c->hevc_ps_len);
+-            c->hevc_ps_sent = true;
+-            LOG("do_generic_decode: prepended HEVC parameter sets (%zu bytes, rap=%d)",
+-                c->hevc_ps_len, (int)hevc_rap);
+-        }
++    uint8_t ps[8192];
++    size_t ps_size = 0;
++    if (is_hevc) {
++        const VAPictureParameterBufferHEVC *p = NULL;
++        const VAIQMatrixBufferHEVC *iq = NULL;
++        const RKBuffer *first = NULL;
++        for (int i=0; i<c->n_pending; ++i) {
++            RKBuffer *b = buffer_by_id(d, c->pending[i]);
++            if (!b || !b->data) continue;
++            if (b->type == VAPictureParameterBufferType && b->size >= sizeof(*p)) p = b->data;
++            if (b->type == VAIQMatrixBufferType && b->size >= sizeof(*iq)) iq = b->data;
++            if (b->type == VASliceDataBufferType && !first) first = b;
++        }
++        if (!p || !first || first->size < 4) return VA_STATUS_ERROR_DECODING_ERROR;
++        const uint8_t *s = first->data;
++        int pid = hpps_id(s, first->size);
++        unsigned nt = s[0] >> 1;
++        ps_size = chrome_ps(p, iq, pid, ps, sizeof(ps));
++        if (!ps_size || !c->hevc_ps_len || (nt>=16 && nt<=23) ||
++            ps_size != c->hevc_ps_len || memcmp(ps, c->hevc_ps, ps_size)) {
++            LOG("Chrome HEVC: %ux%u depth=%u pps=%d nut=%u rps=%u lt=%u scale=%u iq=%d ps=%zu",
++                p->pic_width_in_luma_samples, p->pic_height_in_luma_samples, 8+p->bit_depth_luma_minus8,
++                pid, nt, p->num_short_term_ref_pic_sets, p->num_long_term_ref_pic_sps,
++                p->pic_fields.bits.scaling_list_enabled_flag, !!iq, ps_size);
++            if (!ps_size) return VA_STATUS_ERROR_DECODING_ERROR;
++            PKT_APPEND(ps, ps_size);
++        } else ps_size = 0;
+     }
+     static const uint8_t hevc_sc[4] = {0x00, 0x00, 0x00, 0x01};
+     for (int i = 0; i < c->n_pending; i++) {
+@@ -993,6 +983,11 @@
+         LOG("decode_put_packet failed after retries: %d", ret);
+         if (!is_hidden) c->dq_tail = (c->dq_tail - 1) & 63; /* undo enqueue */
+         return VA_STATUS_ERROR_DECODING_ERROR;
++    }
++
++    if (ps_size) {
++        memcpy(c->hevc_ps, ps, ps_size);
++        c->hevc_ps_len = ps_size;
+     }
+ 
+     /* Altref frames (show_frame=0): MPP decodes them internally as references

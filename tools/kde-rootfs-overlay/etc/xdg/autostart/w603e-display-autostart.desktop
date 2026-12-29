@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=W603E Display Auto Configure
+Exec=/usr/local/bin/w603e-display auto
+NoDisplay=true
+X-GNOME-Autostart-enabled=true

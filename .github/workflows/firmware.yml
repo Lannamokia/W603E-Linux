@@ -1,0 +1,114 @@
+name: W603E V2 firmware
+on:
+  push:
+    branches: ['**']
+    tags: ['**']
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+env:
+  TAG: ${{ github.event.release.tag_name || (github.ref_type == 'tag' && github.ref_name) || '' }}
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  build:
+    if: github.event_name == 'release' || (!github.event.deleted && (github.ref_type == 'branch' || github.event.created))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    outputs:
+      stem: ${{ steps.id.outputs.stem }}
+      commit: ${{ steps.id.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          lfs: false
+      - name: Identify exact revision and asset name
+        id: id
+        run: |
+          export COMMIT=$(git rev-parse HEAD)
+          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+          echo "stem=$(python3 ci/name.py)" >> "$GITHUB_OUTPUT"
+      - name: Cache pinned root filesystem by manifest
+        id: base
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: inputs/debian13-arm64.tar.zst.part-*
+          key: debian-arm64-${{ hashFiles('inputs/debian.sha256') }}
+      - name: Materialize and verify Git LFS input
+        run: |
+          if ! (cd inputs && sha256sum --quiet -c debian.sha256) 2>/dev/null; then
+            git lfs pull --include='inputs/debian13-arm64.tar.zst.part-*'
+          fi
+          (cd inputs && sha256sum --quiet -c debian.sha256)
+          sha256sum -c inputs/board.sha256
+      - name: Prepare disposable hosted runner
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          sudo modprobe loop
+          if (( $(df -Pk . | awk 'END {print $4}') < 42000000 )); then
+            sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          fi
+          df -h .
+          docker build --pull -t w603e-builder ci
+      - name: Cross-compile, assemble, unpack, validate and compress
+        env:
+          STEM: ${{ steps.id.outputs.stem }}
+          COMMIT: ${{ steps.id.outputs.commit }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/rkfw" dist
+          docker run --rm --privileged --network none --shm-size 1g \
+            -e STEM -e TAG -e COMMIT -v "$PWD:/src:ro" -v "$PWD/dist:/export" \
+            -v "$RUNNER_TEMP/rkfw:/mnt/j" w603e-builder
+      - name: Upload only the firmware archive and checksum
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.id.outputs.stem }}
+          path: |
+            dist/*.7z
+            dist/*.7z.sha256
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error
+          overwrite: true
+
+  publish:
+    if: github.event_name == 'release' || (github.ref_type == 'tag' && github.event.created && !github.event.deleted)
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: release-${{ needs.build.outputs.stem }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.build.outputs.stem }}
+          path: dist
+      - name: Publish only to the original tag
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STEM: ${{ needs.build.outputs.stem }}
+          COMMIT: ${{ needs.build.outputs.commit }}
+        run: |
+          set -euo pipefail
+          test -n "$TAG"
+          archive="$STEM.7z"
+          checksum="$archive.sha256"
+          sha256sum -c "$checksum"
+          encoded=$(jq -nr --arg s "refs/tags/$TAG" '$s|@uri')
+          test "$(gh api "repos/$GH_REPO/commits/$encoded" --jq .sha)" = "$COMMIT"
+          if assets=$(gh release view --json assets --jq '.assets[] | select(.state=="uploaded") | .name' -- "$TAG"); then
+            if grep -Fxq "$archive" <<<"$assets" && grep -Fxq "$checksum" <<<"$assets"; then
+              echo 'Release already complete; keeping existing files.'
+              exit 0
+            fi
+            gh release upload --clobber -- "$TAG" "$archive" "$checksum"
+          else
+            gh release create --verify-tag --title="$TAG" --notes="W603E V2 · Debian 13 KDE · $COMMIT. Full eMMC image; back up before flashing. Offline validation only." -- "$TAG" "$archive" "$checksum"
+          fi

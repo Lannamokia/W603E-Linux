@@ -1,0 +1,2 @@
+# Chromium/Electron on Rockchip libmali + Wayland (no XWayland)
+export CHROMIUM_FLAGS="${CHROMIUM_FLAGS:-} --ozone-platform=wayland --use-gl=angle --use-angle=gles --render-node-override=/dev/dri/renderD128 --enable-gpu-rasterization --ignore-gpu-blocklist"

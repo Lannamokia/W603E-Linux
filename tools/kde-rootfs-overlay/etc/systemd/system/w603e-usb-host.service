@@ -1,0 +1,15 @@
+[Unit]
+Description=Use the W603E left download port as a USB host in Linux
+After=w603e-usb-recover.service
+ConditionPathExists=/proc/device-tree/usbdrd/usb@fcc00000
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/w603e-usb-host start
+ExecStop=/usr/local/sbin/w603e-usb-host release
+TimeoutStartSec=20s
+TimeoutStopSec=8s
+
+[Install]
+WantedBy=multi-user.target

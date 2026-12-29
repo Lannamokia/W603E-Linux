@@ -1,0 +1,12 @@
+* text=auto eol=lf
+*.patch -text
+*.bin binary
+*.img binary
+*.ko binary
+*.so binary
+*.exe binary
+*.dtb binary
+*.tar.gz binary
+*.zst binary
+*.deb binary
+inputs/debian13-arm64.tar.zst.part-* filter=lfs diff=lfs merge=lfs -text

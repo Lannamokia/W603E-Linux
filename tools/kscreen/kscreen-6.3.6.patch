@@ -1,0 +1,94 @@
+--- a/common/osdaction.cpp
++++ b/common/osdaction.cpp
+@@ -11,6 +11,7 @@
+ */
+ 
+ #include "osdaction.h"
++#include "w603emirror.h"
+ 
+ #include <KLocalizedString>
+ #include <KScreen/Config>
+@@ -51,6 +52,16 @@
+     const OutputPtr &external = *std::find_if(outputs.cbegin(), outputs.cend(), [&internal](const auto &output) {
+         return output != internal;
+     });
++    // Do this before enabling outputs or moving them; a second Clone must not
++    // overwrite the pre-mirror settings with the temporary layout.
++    if (action == Clone && W603E::supported(internal, external)) {
++        bool shared = false;
++        for (const auto &mode : external->modes()) {
++            shared |= mode->size() == internal->currentMode()->size();
++        }
++        if (!shared) return W603E::mirror(copy, internal, external);
++    }
++    const bool restored = action != Clone && action != NoAction && W603E::restore(internal, external);
+     switch (action) {
+     case KScreen::OsdAction::Action::NoAction:
+         return nullptr;
+@@ -147,7 +158,13 @@
+         break;
+     }
+     }
+-    return new KScreen::SetConfigOperation(copy);
++    auto *job = new KScreen::SetConfigOperation(copy);
++    if (restored) {
++        QObject::connect(job, &ConfigOperation::finished, job, [](ConfigOperation *op) {
++            if (!op->hasError()) QFile::remove(W603E::statePath());
++        });
++    }
++    return job;
+ }
+ 
+ #include "moc_osdaction.cpp"
+--- a/osd/main.cpp
++++ b/osd/main.cpp
+@@ -9,12 +9,29 @@
+ #include <QGuiApplication>
+ 
+ #include "osdmanager.h"
++#include <KScreen/GetConfigOperation>
++#include <KScreen/SetConfigOperation>
++#include <QMap>
+ 
+ int main(int argc, char **argv)
+ {
+     LayerShellQt::Shell::useLayerShell();
+     QGuiApplication app(argc, argv);
+     QGuiApplication::setQuitOnLastWindowClosed(false);
++    // The W603E menu launcher and smoke tests use the exact same actions as F10.
++    if (argc == 3 && QByteArray(argv[1]) == "--layout") {
++        using Action = KScreen::OsdAction;
++        const QMap<QString, Action::Action> actions = {{"mirror", Action::Clone}, {"internal", Action::SwitchToInternal},
++            {"external", Action::SwitchToExternal}, {"right", Action::ExtendRight}, {"left", Action::ExtendLeft}};
++        const auto action = actions.value(QString::fromLocal8Bit(argv[2]), Action::NoAction);
++        if (action == Action::NoAction) return 2;
++        auto *get = new KScreen::GetConfigOperation();
++        if (!get->exec()) { qWarning() << get->errorString(); return 1; }
++        auto *job = Action::applyAction(get->config(), action);
++        if (!job) return 1;
++        if (!job->exec()) { qWarning() << job->errorString(); return 1; }
++        return 0;
++    }
+     KScreen::OsdManager osdManager;
+     return app.exec();
+ }
+--- a/plasmoid/kscreenapplet.cpp
++++ b/plasmoid/kscreenapplet.cpp
+@@ -6,6 +6,7 @@
+ */
+ 
+ #include "kscreenapplet.h"
++#include "../common/w603emirror.h"
+ 
+ #include <QMetaEnum>
+ #include <QQmlEngine> // for qmlRegisterType
+@@ -70,6 +71,9 @@
+         return output->isConnected();
+     });
+ 
++    if (m_connectedOutputCount == 1 && oldConnectedOutputCount == 2) {
++        W603E::undock(m_screenConfiguration);
++    }
+     if (m_connectedOutputCount != oldConnectedOutputCount) {
+         emit connectedOutputCountChanged();
+     }

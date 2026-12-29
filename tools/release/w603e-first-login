@@ -1,0 +1,18 @@
+#!/bin/sh
+# Never collect or store a plaintext password here: use Debian's PAM conversation.
+set -eu
+export LC_ALL=C LANG=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+unset LANGUAGE
+[ -f /etc/w603e-setup-pending ] || exit 0
+[ -t 0 ] || exit 1
+while :; do
+    printf '\n  W603E V2  |  Debian 13 KDE  |  First start\n\n'
+    printf 'Set your password for the local user w603e.\nType it twice. Input is hidden. Use the US keyboard layout.\n\n'
+    if /usr/bin/passwd w603e && /usr/bin/passwd -S w603e | grep -q '^w603e P '; then
+        rm -f /etc/w603e-setup-pending
+        printf '\nPassword saved. Sign in to KDE as w603e.\n'
+        exit 0
+    fi
+    printf '\nPassword not set. Please try again.\n'
+    sleep 2
+done

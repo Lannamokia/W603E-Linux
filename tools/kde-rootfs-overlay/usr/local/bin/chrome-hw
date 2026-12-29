@@ -1,0 +1,11 @@
+#!/bin/sh
+export LIBVA_DRIVER_NAME=rockchip
+export LIBVA_DRIVERS_PATH=/usr/lib/aarch64-linux-gnu/dri
+export EGL_PLATFORM=wayland
+exec /usr/bin/google-chrome-stable \
+  --ozone-platform=wayland --use-gl=angle --use-angle=gles \
+  --render-node-override=/dev/dri/renderD128 \
+  --ignore-gpu-blocklist --enable-gpu-rasterization \
+  --password-store=basic \
+  --enable-features=VaapiVideoDecoder,VaapiVideoDecodeLinuxGL,VaapiIgnoreDriverChecks \
+  "$@"

@@ -1,0 +1,13 @@
+[Unit]
+Description=W603E lid switch: DPMS off/on only (no suspend, no lock)
+After=multi-user.target graphical.target
+Wants=graphical.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/w603e-lid.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

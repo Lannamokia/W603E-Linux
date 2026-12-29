@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Network (nmtui)
+Name[zh_CN]=网络设置 (nmtui)
+Comment=NetworkManager TUI
+Exec=konsole -e nmtui
+Icon=network-wireless
+Categories=Network;
+Terminal=false

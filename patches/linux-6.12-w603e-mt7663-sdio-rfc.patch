@@ -1,0 +1,413 @@
+Subject: [PATCH RFC] W603E: bound MT7663 SDIO error paths and reserve RX memory
+
+For the W603E 6.12.69 tree with W103D combo and RX enhance already applied.
+Keep a per-card 64 KiB reserve for fragmented systems and copy out each skb
+on fallback. Preserve the FIFO transaction and never replay a failed read.
+Do not restore a failed mailbox status read or accept a failed BT ownership
+read. Respect the BT worker deadline (see upstream a257407e2bbbb099)
+and handle SDIO register errors without acknowledging bogus interrupts.
+
+For evaluation only. Does not change the board clock or reset the combo.
+
+---
+diff --git a/drivers/bluetooth/btmtksdio.c b/drivers/bluetooth/btmtksdio.c
+--- a/drivers/bluetooth/btmtksdio.c
++++ b/drivers/bluetooth/btmtksdio.c
+@@ -300,14 +300,17 @@
+ 	return err;
+ }
+ 
+-static u32 btmtksdio_drv_own_query(struct btmtksdio_dev *bdev)
+-{
+-	return sdio_readl(bdev->func, MTK_REG_CHLPCR, NULL);
+-}
+-
+-static u32 btmtksdio_drv_own_query_79xx(struct btmtksdio_dev *bdev)
+-{
+-	return sdio_readl(bdev->func, MTK_REG_PD2HRM0R, NULL);
++/* A failed SDIO read returns all ones, not proof of ownership. */
++static int btmtksdio_poll_own(struct btmtksdio_dev *bdev, u32 reg, u32 mask,
++			      bool driver_owns)
++{
++	u32 val;
++	int err, ret;
++
++	ret = read_poll_timeout(sdio_readl, val,
++				err || !!(val & mask) == driver_owns,
++				2000, 1000000, false, bdev->func, reg, &err);
++	return err ?: ret;
+ }
+ 
+ static u32 btmtksdio_chcr_query(struct btmtksdio_dev *bdev)
+@@ -317,7 +320,6 @@
+ 
+ static int btmtksdio_fw_pmctrl(struct btmtksdio_dev *bdev)
+ {
+-	u32 status;
+ 	int err;
+ 
+ 	sdio_claim_host(bdev->func);
+@@ -326,9 +328,10 @@
+ 	    test_bit(BTMTKSDIO_PATCH_ENABLED, &bdev->tx_state)) {
+ 		sdio_writel(bdev->func, CSICR_CLR_MBOX_ACK, MTK_REG_CSICR,
+ 			    &err);
+-		err = readx_poll_timeout(btmtksdio_drv_own_query_79xx, bdev,
+-					 status, !(status & PD2HRM0R_DRV_OWN),
+-					 2000, 1000000);
++		if (err)
++			goto out;
++		err = btmtksdio_poll_own(bdev, MTK_REG_PD2HRM0R,
++					 PD2HRM0R_DRV_OWN, false);
+ 		if (err < 0) {
+ 			bt_dev_err(bdev->hdev, "mailbox ACK not cleared");
+ 			goto out;
+@@ -340,8 +343,8 @@
+ 	if (err < 0)
+ 		goto out;
+ 
+-	err = readx_poll_timeout(btmtksdio_drv_own_query, bdev, status,
+-				 !(status & C_COM_DRV_OWN), 2000, 1000000);
++	err = btmtksdio_poll_own(bdev, MTK_REG_CHLPCR,
++				 C_COM_DRV_OWN, false);
+ 
+ out:
+ 	sdio_release_host(bdev->func);
+@@ -354,7 +357,6 @@
+ 
+ static int btmtksdio_drv_pmctrl(struct btmtksdio_dev *bdev)
+ {
+-	u32 status;
+ 	int err;
+ 
+ 	sdio_claim_host(bdev->func);
+@@ -364,14 +366,13 @@
+ 	if (err < 0)
+ 		goto out;
+ 
+-	err = readx_poll_timeout(btmtksdio_drv_own_query, bdev, status,
+-				 status & C_COM_DRV_OWN, 2000, 1000000);
++	err = btmtksdio_poll_own(bdev, MTK_REG_CHLPCR,
++				 C_COM_DRV_OWN, true);
+ 
+ 	if (!err && bdev->data->lp_mbox_supported &&
+ 	    test_bit(BTMTKSDIO_PATCH_ENABLED, &bdev->tx_state))
+-		err = readx_poll_timeout(btmtksdio_drv_own_query_79xx, bdev,
+-					 status, status & PD2HRM0R_DRV_OWN,
+-					 2000, 1000000);
++		err = btmtksdio_poll_own(bdev, MTK_REG_PD2HRM0R,
++					 PD2HRM0R_DRV_OWN, true);
+ 
+ out:
+ 	sdio_release_host(bdev->func);
+@@ -556,17 +557,27 @@
+ 	struct sk_buff *skb;
+ 	int err;
+ 
+-	pm_runtime_get_sync(bdev->dev);
++	/* Setup sends WMT commands before runtime PM is enabled. */
++	err = pm_runtime_get_sync(bdev->dev);
++	if (err < 0 && !(err == -EACCES && !pm_runtime_enabled(bdev->dev))) {
++		pm_runtime_put_noidle(bdev->dev);
++		dev_err_ratelimited(bdev->dev, "BT SDIO resume failed: %d\n", err);
++		return;
++	}
+ 
+ 	sdio_claim_host(bdev->func);
+ 
+ 	/* Disable interrupt */
+-	sdio_writel(bdev->func, C_INT_EN_CLR, MTK_REG_CHLPCR, NULL);
++	sdio_writel(bdev->func, C_INT_EN_CLR, MTK_REG_CHLPCR, &err);
++	if (err)
++		goto out;
+ 
+ 	txrx_timeout = jiffies + 5 * HZ;
+ 
+ 	do {
+-		int_status = sdio_readl(bdev->func, MTK_REG_CHISR, NULL);
++		int_status = sdio_readl(bdev->func, MTK_REG_CHISR, &err);
++		if (err)
++			break;
+ 
+ 		/* Ack an interrupt as soon as possible before any operation on
+ 		 * hardware.
+@@ -577,13 +588,17 @@
+ 		 * not be raised again but there is still pending data in the hardware
+ 		 * FIFO.
+ 		 */
+-		sdio_writel(bdev->func, int_status, MTK_REG_CHISR, NULL);
++		sdio_writel(bdev->func, int_status, MTK_REG_CHISR, &err);
++		if (err)
++			break;
+ 		int_status &= INT_MASK;
+ 
+ 		if ((int_status & FW_MAILBOX_INT) &&
+ 		    bdev->data->chipid == 0x7921) {
+ 			sdio_writel(bdev->func, PH2DSM0R_DRIVER_OWN,
+-				    MTK_REG_PH2DSM0R, NULL);
++				    MTK_REG_PH2DSM0R, &err);
++			if (err)
++				break;
+ 		}
+ 
+ 		if (int_status & FW_OWN_BACK_INT)
+@@ -607,17 +622,25 @@
+ 		}
+ 
+ 		if (int_status & RX_DONE_INT) {
+-			rx_size = sdio_readl(bdev->func, MTK_REG_CRPLR, NULL);
++			rx_size = sdio_readl(bdev->func, MTK_REG_CRPLR, &err);
++			if (err)
++				break;
+ 			rx_size = (rx_size & RX_PKT_LEN) >> 16;
+ 			if (btmtksdio_rx_packet(bdev, rx_size) < 0)
+ 				bdev->hdev->stat.err_rx++;
+ 		}
+-	} while (int_status || time_is_before_jiffies(txrx_timeout));
+-
+-	/* Enable interrupt */
+-	if (bdev->func->irq_handler)
+-		sdio_writel(bdev->func, C_INT_EN_SET, MTK_REG_CHLPCR, NULL);
+-
++	} while (int_status && time_before(jiffies, txrx_timeout));
++
++	if (!err && int_status)
++		dev_warn_ratelimited(bdev->dev, "BT SDIO drain deadline reached\n");
++out:
++	if (err)
++		dev_err_ratelimited(bdev->dev, "BT SDIO transfer failed: %d\n", err);
++	if (bdev->func->irq_handler) {
++		sdio_writel(bdev->func, C_INT_EN_SET, MTK_REG_CHLPCR, &err);
++		if (err)
++			dev_err_ratelimited(bdev->dev, "BT IRQ restore failed: %d\n", err);
++	}
+ 	sdio_release_host(bdev->func);
+ 
+ 	pm_runtime_mark_last_busy(bdev->dev);
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7663s/mt7663s_w103d.h b/drivers/net/wireless/mediatek/mt76/mt7663s/mt7663s_w103d.h
+--- a/drivers/net/wireless/mediatek/mt76/mt7663s/mt7663s_w103d.h
++++ b/drivers/net/wireless/mediatek/mt76/mt7663s/mt7663s_w103d.h
+@@ -72,6 +72,8 @@
+ bool mt7663s_w103d_should_wait_resp(int cmd);
+ void mt7663s_w103d_install_legacy_ops(struct mt7615_mcu_ops *ops);
+ 
++void *mt7663s_w103d_rx_bounce(struct mt76_dev *mdev, unsigned int len);
++
+ #define W103D_TX_PAGE_PER_FRAME		16
+ #define W103D_QUOTA_WATCHDOG_MS		4
+ #define W103D_TX_QUOTA_RETRY_MAX	3
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7663s/mt7663s_w103d.c b/drivers/net/wireless/mediatek/mt76/mt7663s/mt7663s_w103d.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7663s/mt7663s_w103d.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7663s/mt7663s_w103d.c
+@@ -3,6 +3,7 @@
+ 
+ #include <linux/mmc/sdio_func.h>
+ #include <linux/cache.h>
++#include <linux/sizes.h>
+ #include <linux/of.h>
+ #include <linux/iopoll.h>
+ #include <linux/delay.h>
+@@ -41,6 +42,7 @@
+  */
+ struct mt7663s_w103d_intr_state {
+ 	spinlock_t lock;
++	void *rx_bounce;
+ 	struct mt7663s_intr pending;
+ 	/* Meson descriptor DMA requires 8-byte alignment. Also isolate the
+ 	 * DMA_FROM_DEVICE buffers from CPU-owned state at cache-line granularity.
+@@ -95,6 +97,16 @@
+ 	return mdev->sdio.intr_data;
+ }
+ 
++/* The RX handler holds the SDIO host across both ports. Never let an
++ * skb reference this device-managed DMA buffer beyond the current read.
++ */
++void *mt7663s_w103d_rx_bounce(struct mt76_dev *mdev, unsigned int len)
++{
++	if (len > SZ_64K)
++		return NULL;
++	return mt7663s_w103d_intr_state(mdev)->rx_bounce;
++}
++
+ static void mt7663s_w103d_quota_work(struct work_struct *work);
+ 
+ int mt7663s_w103d_init_intr(struct mt76_dev *mdev)
+@@ -104,6 +116,11 @@
+ 	state = devm_kzalloc(mdev->dev, sizeof(*state), GFP_KERNEL);
+ 	if (!state)
+ 		return -ENOMEM;
++
++	state->rx_bounce = (void *)devm_get_free_pages(mdev->dev,
++			GFP_KERNEL | __GFP_NOWARN, get_order(SZ_64K));
++	if (!state->rx_bounce)
++		dev_warn(mdev->dev, "W103D: no RX reserve, using page allocation\n");
+ 
+ 	spin_lock_init(&state->lock);
+ 	atomic_set(&state->irq_queued, 0);
+@@ -402,6 +419,15 @@
+ 	spin_unlock_irqrestore(&state->lock, flags);
+ }
+ 
++static void mt7663s_w103d_enable_irq(struct mt76_dev *mdev)
++{
++	int err;
++
++	sdio_writeb(mdev->sdio.func, WHLPCR_INT_EN_SET, MCR_WHLPCR, &err);
++	if (err)
++		dev_err_ratelimited(mdev->dev, "W103D: IRQ enable failed: %d\n", err);
++}
++
+ bool mt7663s_w103d_txrx_worker_next(struct mt76_dev *mdev)
+ {
+ 	struct mt7663s_w103d_intr_state *state =
+@@ -416,7 +442,7 @@
+ 	spin_unlock_irqrestore(&state->lock, flags);
+ 	if (!pending && !test_bit(MT76_MCU_RESET, &mdev->phy.state) &&
+ 	    !test_bit(MT76_STATE_SUSPEND, &mdev->phy.state))
+-		sdio_writeb(mdev->sdio.func, WHLPCR_INT_EN_SET, MCR_WHLPCR, NULL);
++		mt7663s_w103d_enable_irq(mdev);
+ 	sdio_release_host(mdev->sdio.func);
+ 
+ 	return pending;
+@@ -710,7 +736,7 @@
+ 	sdio_claim_host(func);
+ 	irq_enable = sdio_readb(func, MCR_WHLPCR, &err);
+ 	if (err)
+-		goto out;
++		goto release;
+ 	irq_enable &= WHLPCR_INT_EN_SET;
+ 	sdio_writeb(func, WHLPCR_INT_EN_CLR, MCR_WHLPCR, &err);
+ 	if (err)
+@@ -746,7 +772,9 @@
+ 		value = ~0;
+ 
+ out:
+-	sdio_writeb(func, irq_enable, MCR_WHLPCR, NULL);
++	if (irq_enable)
++		mt7663s_w103d_enable_irq(mdev);
++release:
+ 	sdio_release_host(func);
+ 	if (err == -ETIMEDOUT)
+ 		mt7663s_w103d_mailbox_backoff(mdev);
+@@ -771,7 +799,7 @@
+ 	sdio_claim_host(func);
+ 	irq_enable = sdio_readb(func, MCR_WHLPCR, &err);
+ 	if (err)
+-		goto out;
++		goto release;
+ 	irq_enable &= WHLPCR_INT_EN_SET;
+ 	sdio_writeb(func, WHLPCR_INT_EN_CLR, MCR_WHLPCR, &err);
+ 	if (err)
+@@ -800,7 +828,9 @@
+ 		err = -EIO;
+ 
+ out:
+-	sdio_writeb(func, irq_enable, MCR_WHLPCR, NULL);
++	if (irq_enable)
++		mt7663s_w103d_enable_irq(mdev);
++release:
+ 	sdio_release_host(func);
+ 	if (err == -ETIMEDOUT)
+ 		mt7663s_w103d_mailbox_backoff(mdev);
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7663s/mt7663s_txrx.c b/drivers/net/wireless/mediatek/mt76/mt7663s/mt7663s_txrx.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7663s/mt7663s_txrx.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7663s/mt7663s_txrx.c
+@@ -23,6 +23,11 @@
+ 
+ #define W103D_TX_FRAMES_PER_QUEUE 32
+ #define W103D_TX_WORKER_ROUNDS 8
++
++static unsigned long rx_bounce_reads;
++static unsigned long rx_bounce_drops;
++module_param(rx_bounce_reads, ulong, 0444);
++module_param(rx_bounce_drops, ulong, 0444);
+ 
+ static int mt76s_refill_sched_quota(struct mt76_dev *dev, u32 *data)
+ {
+@@ -114,19 +119,33 @@
+ 	if (len > sdio->func->cur_blksize)
+ 		len = roundup(len, sdio->func->cur_blksize);
+ 
+-	page = __dev_alloc_pages(GFP_KERNEL, get_order(len));
+-	if (!page)
++	/* Keep the zero-copy path when pages are readily available. Avoid
++	 * direct reclaim and emergency reserves while holding the shared
++	 * host. Read the entire aggregate including its trailer exactly once.
++	 */
++	buf = mt7663s_w103d_rx_bounce(dev, len);
++	if (buf)
++		page = alloc_pages(GFP_NOWAIT | __GFP_COMP | __GFP_NOWARN,
++				   get_order(len));
++	else
++		page = __dev_alloc_pages(GFP_KERNEL, get_order(len));
++	if (page)
++		buf = page_address(page);
++	else if (buf)
++		rx_bounce_reads++;
++	else
+ 		return -ENOMEM;
+-
+-	buf = page_address(page);
+ 
+ 	sdio_claim_host(sdio->func);
+ 	err = sdio_readsb(sdio->func, buf, MCR_WRDR(qid), len);
+ 	sdio_release_host(sdio->func);
+ 
+ 	if (err < 0) {
+-		dev_err(dev->dev, "sdio read data failed:%d\n", err);
+-		put_page(page);
++		dev_err_ratelimited(dev->dev,
++				    "W103D: RX%d read failed: %d, bytes=%d packets=%d bounce=%d\n",
++				    qid, err, len, num, !page);
++		if (page)
++			put_page(page);
+ 		return err;
+ 	}
+ 
+@@ -163,8 +182,16 @@
+ 		if (!dev->drv->rx_check || dev->drv->rx_check(dev, buf, len)) {
+ 			if (q->queued + queued >= q->ndesc)
+ 				goto next;
+-			e->skb = mt76s_build_rx_skb(buf, len,
+-						    span);
++			if (page) {
++				e->skb = mt76s_build_rx_skb(buf, len, span);
++			} else {
++				/* No fragment may outlive this reusable buffer. */
++				e->skb = alloc_skb(len, GFP_NOWAIT | __GFP_NOWARN);
++				if (e->skb)
++					skb_put_data(e->skb, buf, len);
++				else
++					rx_bounce_drops++;
++			}
+ 			if (!e->skb)
+ 				goto next;
+ 
+@@ -173,7 +200,8 @@
+ next:
+ 		buf += span;
+ 	}
+-	put_page(page);
++	if (page)
++		put_page(page);
+ 
+ 	spin_lock_bh(&q->lock);
+ 	q->head = (q->head + queued) % q->ndesc;
+@@ -186,7 +214,8 @@
+ 
+ invalid_tail:
+ 	dev_err_ratelimited(dev->dev, "W103D: invalid RX enhance trailer\n");
+-	put_page(page);
++	if (page)
++		put_page(page);
+ 	return err;
+ }
+ 
+@@ -249,6 +278,8 @@
+ 	mt7663s_w103d_save_intr(dev, &intr);
+ out:
+ 	sdio_release_host(sdio->func);
++	if (ret == -ENOMEM)
++		usleep_range(1000, 2000);
+ 	return ret < 0 ? ret : nframes;
+ }
+ 

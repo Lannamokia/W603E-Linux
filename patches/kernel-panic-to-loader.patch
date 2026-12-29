@@ -1,0 +1,58 @@
+--- a/include/linux/reboot-mode.h
++++ b/include/linux/reboot-mode.h
+@@ -10,6 +10,7 @@
+ 	struct notifier_block reboot_notifier;
+ 	struct notifier_block pre_restart_notifier;
+ 	struct notifier_block panic_notifier;
++	const char *panic_mode;
+ };
+ 
+ int reboot_mode_register(struct reboot_mode_driver *reboot);
+--- a/drivers/power/reset/reboot-mode.c
++++ b/drivers/power/reset/reboot-mode.c
+@@ -94,10 +94,9 @@
+ 				      unsigned long ev, void *ptr)
+ {
+ 	struct reboot_mode_driver *reboot;
+-	const char *cmd = "panic";
+ 
+ 	reboot = container_of(this, struct reboot_mode_driver, panic_notifier);
+-	reboot_mode_write(reboot, cmd);
++	reboot_mode_write(reboot, reboot->panic_mode);
+ 
+ 	return NOTIFY_DONE;
+ }
+@@ -133,6 +132,10 @@
+ 
+ 	INIT_LIST_HEAD(&reboot->head);
+ 
++	if (of_property_read_string(np, "rockchip,panic-mode",
++				    &reboot->panic_mode))
++		reboot->panic_mode = "panic";
++
+ 	for_each_property_of_node(np, prop) {
+ 		if (strncmp(prop->name, PREFIX, len))
+ 			continue;
+--- a/drivers/power/reset/syscon-reboot-mode.c
++++ b/drivers/power/reset/syscon-reboot-mode.c
+@@ -91,7 +91,20 @@
+ 		.of_match_table = syscon_reboot_mode_of_match,
+ 	},
+ };
++#if IS_ENABLED(CONFIG_SYSCON_REBOOT_MODE_MODULE)
+ module_platform_driver(syscon_reboot_mode_driver);
++#else
++/*
++ * Register the driver at arch_initcall so it binds as soon as DT devices
++ * are populated (arch_initcall_sync), before subsys_initcall drivers such
++ * as the IOMMU can panic.
++ */
++static int __init syscon_reboot_mode_driver_init(void)
++{
++	return platform_driver_register(&syscon_reboot_mode_driver);
++}
++arch_initcall(syscon_reboot_mode_driver_init);
++#endif
+ 
+ MODULE_AUTHOR("Andy Yan <andy.yan@rock-chips.com");
+ MODULE_DESCRIPTION("SYSCON reboot mode driver");

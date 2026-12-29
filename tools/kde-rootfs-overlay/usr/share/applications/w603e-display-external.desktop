@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=显示：仅外接屏幕
+Comment=W603E 显示模式切换
+Exec=/usr/local/bin/w603e-display external
+Icon=video-display
+Terminal=false
+Categories=Settings;System;

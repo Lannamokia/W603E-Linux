@@ -1,0 +1,8 @@
+#!/bin/sh
+# VLC 3 / FFmpeg 7 only. Keep the global VA driver and other players intact.
+private=/usr/local/lib/w603e-vlc
+export LIBVA_DRIVER_NAME=rockchip
+export LIBVA_DRIVERS_PATH="$private"
+export QT_QPA_PLATFORM=xcb
+export LD_PRELOAD="$private/hevc-ps.so${LD_PRELOAD:+:$LD_PRELOAD}"
+exec /usr/bin/vlc --avcodec-hw=vaapi --vout=gl --gl=egl_x11 "$@"

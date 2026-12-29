@@ -1,0 +1,13 @@
+[Unit]
+Description=Refresh the W603E V2 SBS charge LEDs and battery notifications
+ConditionKernelVersion=6.12.69-g470f9dccbdc4-dirty
+ConditionPathExists=!/sys/module/w603e_sbs_notify
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecCondition=/usr/bin/grep -Fxq "#14 SMP Mon Dec 28 21:42:34 CST 2026" /proc/sys/kernel/version
+ExecStart=/usr/sbin/insmod /usr/local/lib/w603e/w603e_sbs_notify.ko
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,1 @@
+export KWIN_COMPOSE=O2ES

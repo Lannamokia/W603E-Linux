@@ -1,0 +1,52 @@
+source: /mnt/j/temp/ExportImage_parts/recovered/boot_a.img
+sha256: 4826562cea96c0f6e92d8ba5c7378dd2a7e6ad005d8df7f510e3d33819ac8c94
+fdt_occurrences: 29  unique: 14
+
+00 stock-dtb-00-boardv0.dtb size=138018 sha256=2c2e5422c0bbad50c6d00d85186c677da8a2db0a8597a57df74197bed5609491 board_versions=[0] zte=['zte,smart_battery', 'zte-gpio-ctl', 'zte-usblimited']
+01 stock-dtb-01-boardnov.dtb size=134576 sha256=cca1587cab6f24710459826577df7382c8314155595e0064f1e3c479c25e18e2 board_versions=[] zte=['zte-gpio-ctl']
+02 stock-dtb-02-boardnov.dtb size=134930 sha256=df062395f8ac27da1626ffafa0e68114d69e9e230b693062dcba639258b7c3f4 board_versions=[] zte=['zte-gpio-ctl']
+03 stock-dtb-03-boardnov.dtb size=134898 sha256=c6e4ac35bcaf3eec060348674f7c3ef2e841ffb8c9a75edae46d8a921dd81b34 board_versions=[] zte=['zte-gpio-ctl']
+04 stock-dtb-04-boardnov.dtb size=134898 sha256=2d5170819e8217276d905de22e7213eb0919817843c9c4db8eb7f39198ad5998 board_versions=[] zte=['zte-gpio-ctl']
+05 stock-dtb-05-boardv1.dtb size=138042 sha256=6590caece80b46b7e336971a6f784bb0f5dee812a8fa02259b2a65414de6e1c6 board_versions=[1] zte=['zte,smart_battery', 'zte-gpio-ctl', 'zte-usblimited']
+06 stock-dtb-06-boardv7.dtb size=138042 sha256=b77aa37dc7080915d7e70deccab0efaa75ced897e5830a8c3620e382d1827670 board_versions=[7] zte=['zte,smart_battery', 'zte-gpio-ctl', 'zte-usblimited']
+07 stock-dtb-07-boardv6.dtb size=139517 sha256=c18530990139b5404f2371f029f2d7d11371584b2bb336214cba34f4a4c2e285 board_versions=[6] zte=['zte,smart_battery', 'zte-gpio-ctl', 'zte-usblimited']
+08 stock-dtb-08-boardv6-v10.dtb size=139537 sha256=164c0e377040ddb91e1f65b5b199578e3f8cab3ce91f4ada3ca0366b5c3a0381 board_versions=[6, 10] zte=['zte,smart_battery', 'zte-gpio-ctl', 'zte-usblimited']
+09 stock-dtb-09-boardv8.dtb size=138130 sha256=69bcacb4ab152b7ff9212b75140f6a6e688e7494d7fe015ffb530d521861f308 board_versions=[8] zte=['zte,smart_battery', 'zte-gpio-ctl', 'zte-usblimited']
+10 stock-dtb-10-boardv2.dtb size=138833 sha256=744aca3153272cf193f83289c0274fca133c1d4b2037f6e0d890c1dd837aecb6 board_versions=[2] zte=['zte,smart_battery', 'zte-gpio-ctl', 'zte-usblimited']
+11 stock-dtb-11-boardv5.dtb size=138833 sha256=769bd3a49b4d799527bf8e93e328f34a3b9ff3580b574846019506333641bf85 board_versions=[5] zte=['zte,smart_battery', 'zte-gpio-ctl', 'zte-usblimited']
+12 stock-dtb-12-boardv3.dtb size=138833 sha256=2cac4f9b86c2ef85eea6f02542807e4e6c8699211264ebb8f8b8247dc7eb1956 board_versions=[3] zte=['zte,smart_battery', 'zte-gpio-ctl', 'zte-usblimited']
+13 stock-dtb-13-boardv4.dtb size=138126 sha256=b68d53a6300457a9831c3eeb450ea1679f85a72c6546be75bd8678ba55485adb board_versions=[4] zte=['zte,smart_battery', 'zte-gpio-ctl', 'zte-usblimited']
+
+v2_selected: stock-dtb-10-boardv2.dtb offset=0x70c7800 size=138833 sha256=744aca3153272cf193f83289c0274fca133c1d4b2037f6e0d890c1dd837aecb6
+v2_dts: /mnt/j/项目/W603E-Linux/dts/stock-android/w603e-v2-stock-android.dts
+
+occurrences (in boot_a.img order):
+  #00 off=0x06f56a00 size=138018 -> stock-dtb-00-boardv0.dtb sha256=2c2e5422c0bbad50c6d00d85186c677da8a2db0a8597a57df74197bed5609491
+  #01 off=0x06f78600 size=134576 -> stock-dtb-01-boardnov.dtb sha256=cca1587cab6f24710459826577df7382c8314155595e0064f1e3c479c25e18e2
+  #02 off=0x06f99400 size=134930 -> stock-dtb-02-boardnov.dtb sha256=df062395f8ac27da1626ffafa0e68114d69e9e230b693062dcba639258b7c3f4
+  #03 off=0x06fba400 size=134898 -> stock-dtb-03-boardnov.dtb sha256=c6e4ac35bcaf3eec060348674f7c3ef2e841ffb8c9a75edae46d8a921dd81b34
+  #04 off=0x06fdb400 size=134898 -> stock-dtb-04-boardnov.dtb sha256=2d5170819e8217276d905de22e7213eb0919817843c9c4db8eb7f39198ad5998
+  #05 off=0x06ffc400 size=138018 -> stock-dtb-00-boardv0.dtb sha256=2c2e5422c0bbad50c6d00d85186c677da8a2db0a8597a57df74197bed5609491
+  #06 off=0x0701e000 size=138042 -> stock-dtb-05-boardv1.dtb sha256=6590caece80b46b7e336971a6f784bb0f5dee812a8fa02259b2a65414de6e1c6
+  #07 off=0x0703fc00 size=138042 -> stock-dtb-06-boardv7.dtb sha256=b77aa37dc7080915d7e70deccab0efaa75ced897e5830a8c3620e382d1827670
+  #08 off=0x07061800 size=139517 -> stock-dtb-07-boardv6.dtb sha256=c18530990139b5404f2371f029f2d7d11371584b2bb336214cba34f4a4c2e285
+  #09 off=0x07083a00 size=139537 -> stock-dtb-08-boardv6-v10.dtb sha256=164c0e377040ddb91e1f65b5b199578e3f8cab3ce91f4ada3ca0366b5c3a0381
+  #10 off=0x070a5c00 size=138130 -> stock-dtb-09-boardv8.dtb sha256=69bcacb4ab152b7ff9212b75140f6a6e688e7494d7fe015ffb530d521861f308
+  #11 off=0x070c7800 size=138833 -> stock-dtb-10-boardv2.dtb sha256=744aca3153272cf193f83289c0274fca133c1d4b2037f6e0d890c1dd837aecb6
+  #12 off=0x070e9800 size=138833 -> stock-dtb-11-boardv5.dtb sha256=769bd3a49b4d799527bf8e93e328f34a3b9ff3580b574846019506333641bf85
+  #13 off=0x0710b800 size=138833 -> stock-dtb-12-boardv3.dtb sha256=2cac4f9b86c2ef85eea6f02542807e4e6c8699211264ebb8f8b8247dc7eb1956
+  #14 off=0x0712d800 size=138126 -> stock-dtb-13-boardv4.dtb sha256=b68d53a6300457a9831c3eeb450ea1679f85a72c6546be75bd8678ba55485adb
+  #15 off=0x07d38800 size=134576 -> stock-dtb-01-boardnov.dtb sha256=cca1587cab6f24710459826577df7382c8314155595e0064f1e3c479c25e18e2
+  #16 off=0x07d595b0 size=134898 -> stock-dtb-03-boardnov.dtb sha256=c6e4ac35bcaf3eec060348674f7c3ef2e841ffb8c9a75edae46d8a921dd81b34
+  #17 off=0x07d7a4a2 size=134898 -> stock-dtb-04-boardnov.dtb sha256=2d5170819e8217276d905de22e7213eb0919817843c9c4db8eb7f39198ad5998
+  #18 off=0x07d9b394 size=134930 -> stock-dtb-02-boardnov.dtb sha256=df062395f8ac27da1626ffafa0e68114d69e9e230b693062dcba639258b7c3f4
+  #19 off=0x07dbc2a6 size=138042 -> stock-dtb-06-boardv7.dtb sha256=b77aa37dc7080915d7e70deccab0efaa75ced897e5830a8c3620e382d1827670
+  #20 off=0x07dddde0 size=139517 -> stock-dtb-07-boardv6.dtb sha256=c18530990139b5404f2371f029f2d7d11371584b2bb336214cba34f4a4c2e285
+  #21 off=0x07dffedd size=138042 -> stock-dtb-05-boardv1.dtb sha256=6590caece80b46b7e336971a6f784bb0f5dee812a8fa02259b2a65414de6e1c6
+  #22 off=0x07e21a17 size=138018 -> stock-dtb-00-boardv0.dtb sha256=2c2e5422c0bbad50c6d00d85186c677da8a2db0a8597a57df74197bed5609491
+  #23 off=0x07e43539 size=139537 -> stock-dtb-08-boardv6-v10.dtb sha256=164c0e377040ddb91e1f65b5b199578e3f8cab3ce91f4ada3ca0366b5c3a0381
+  #24 off=0x07e6564a size=138130 -> stock-dtb-09-boardv8.dtb sha256=69bcacb4ab152b7ff9212b75140f6a6e688e7494d7fe015ffb530d521861f308
+  #25 off=0x07e871dc size=138833 -> stock-dtb-11-boardv5.dtb sha256=769bd3a49b4d799527bf8e93e328f34a3b9ff3580b574846019506333641bf85
+  #26 off=0x07ea902d size=138833 -> stock-dtb-12-boardv3.dtb sha256=2cac4f9b86c2ef85eea6f02542807e4e6c8699211264ebb8f8b8247dc7eb1956
+  #27 off=0x07ecae7e size=138833 -> stock-dtb-10-boardv2.dtb sha256=744aca3153272cf193f83289c0274fca133c1d4b2037f6e0d890c1dd837aecb6
+  #28 off=0x07eecccf size=138126 -> stock-dtb-13-boardv4.dtb sha256=b68d53a6300457a9831c3eeb450ea1679f85a72c6546be75bd8678ba55485adb

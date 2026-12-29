@@ -1,0 +1,6 @@
+[Daemon]
+Autolock=true
+LockOnResume=true
+Timeout=5
+RequirePassword=true
+LockGrace=0

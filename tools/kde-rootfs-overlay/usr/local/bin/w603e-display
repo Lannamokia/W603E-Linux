@@ -1,0 +1,115 @@
+#!/bin/bash
+# W603E display mode switcher (KDE Wayland via kscreen-doctor; X11 via xrandr fallback)
+#   extend | extend4k | mirror | internal | external | external4k | auto | status
+set -u
+PREF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/w603e"
+PREF_FILE="$PREF_DIR/display-pref"
+INT_MODE="1920x1200@60"
+EXT_1080="1920x1080@60"
+EXT_4K="3840x2160@60"
+
+apply_wayland() {
+  # KWin reads /etc/xdg/kwinoutputconfig.json only if the user has no config.
+  # Never reset the panel scale here, even when returning from HDMI-only.
+  local mode="$1" internal external width enabled m=$EXT_1080
+  read -r internal external width enabled < <(kscreen-doctor -j | python3 -c '
+import json, math, sys
+outputs = [o for o in json.load(sys.stdin)["outputs"] if o["connected"]]
+panel = next((o for o in outputs if o["name"].startswith("eDP-")), None)
+if not panel:
+    sys.exit("W603E: no connected eDP panel")
+external = next((o["name"] for o in outputs if o["name"].startswith(("HDMI-", "DP-"))), "-")
+# Match KWin generateConfig(): ceil(transformed mode width / scale).
+w, h = map(int, sys.argv[1].split("@")[0].split("x"))
+pixels = h if panel.get("rotation") in (2, 8) else w
+print(panel["name"], external, math.ceil(pixels / panel["scale"]), int(panel["enabled"]))
+' "$INT_MODE") || return 1
+  if [[ $external == - ]]; then
+    # A saved external-only layout must not leave the laptop blank when undocked.
+    if [[ ${2:-} == auto && $enabled == 1 ]]; then return 0; fi
+    mode=internal
+  fi
+  # Mirror uses the same native KScreen action as Meta+P and the tray. Restore
+  # the saved scales before calculating an extended desktop from a mirror.
+  local kscreen=/usr/local/libexec/w603e-kscreen-osd
+  local state=${XDG_STATE_HOME:-$HOME/.local/state}/w603e/kscreen-mirror.ini
+  if [[ $mode == mirror ]]; then
+    "$kscreen" --layout mirror
+    return $?
+  fi
+  if [[ $external != - && -f $state && ${3:-} != restored ]]; then
+    case "$mode" in
+      internal|external) "$kscreen" --layout "$mode"; return $? ;;
+      extend) "$kscreen" --layout right; return $? ;;
+      *4k) "$kscreen" --layout right || return 1; apply_wayland "$mode" "${2:-}" restored; return $? ;;
+    esac
+  fi
+  [[ $mode == *4k ]] && m=$EXT_4K
+  local panel=("output.$internal.enable" "output.$internal.mode.$INT_MODE" "output.$internal.position.0,0")
+  local hdmi=("output.$external.enable" "output.$external.mode.$m" "output.$external.scale.1")
+  case "$mode" in
+    internal)
+      if [[ $external != - ]]; then panel+=("output.$external.disable"); fi
+      kscreen-doctor "${panel[@]}" ;;
+    external|external4k)
+      kscreen-doctor "${hdmi[@]}" "output.$external.position.0,0" "output.$internal.disable" ;;
+    extend|extend4k)
+      kscreen-doctor "${panel[@]}" "${hdmi[@]}" "output.$external.position.$width,0" ;;
+  esac
+}
+
+apply_x11() {
+  export DISPLAY="${DISPLAY:-:0}"
+  local internal external m
+  internal=$(xrandr --query | awk '/ connected/{print $1}' | grep -E '^eDP' | head -1)
+  external=$(xrandr --query | awk '/ connected/{print $1}' | grep -E '^(HDMI|DP)' | head -1)
+  [ -z "$internal" ] && internal="eDP-1"
+  case "$1" in
+    internal)
+      xrandr --output "$external" --off --output "$internal" --mode 1920x1200 --pos 0x0 --primary ;;
+    external|external4k)
+      m=1920x1080; [ "$1" = external4k ] && m=3840x2160
+      if xrandr --query | grep -q "^$external connected"; then
+        xrandr --output "$internal" --off --output "$external" --mode "$m" --rate 60 --pos 0x0 --primary
+      fi ;;
+    extend|extend4k)
+      m=1920x1080; [ "$1" = extend4k ] && m=3840x2160
+      if xrandr --query | grep -q "^$external connected"; then
+        xrandr --output "$internal" --mode 1920x1200 --rate 60 --pos 0x0 --primary \
+               --output "$external" --mode "$m" --rate 60 --pos 1920x0
+      else
+        xrandr --output "$internal" --mode 1920x1200 --rate 60 --pos 0x0 --primary
+      fi ;;
+    mirror)
+      if xrandr --query | grep -q "^$external connected"; then
+        if ! xrandr --query | grep -q "1920x1200_60"; then
+          xrandr --newmode "1920x1200_60" 154.00 1920 1968 2000 2080 1200 1203 1209 1235 -hsync +vsync 2>/dev/null
+        fi
+        xrandr --addmode "$external" 1920x1200_60 2>/dev/null
+        xrandr --output "$internal" --mode 1920x1200 --pos 0x0 --primary \
+               --output "$external" --mode 1920x1200_60 --same-as "$internal"
+      fi ;;
+  esac
+}
+
+is_wayland() { [ -n "${WAYLAND_DISPLAY:-}" ] || [ "${XDG_SESSION_TYPE:-}" = "wayland" ]; }
+save_pref() { mkdir -p "$PREF_DIR" 2>/dev/null; echo "$1" > "$PREF_FILE" 2>/dev/null; }
+
+case "${1:-status}" in
+  status)
+    if is_wayland; then kscreen-doctor -o; else xrandr --query; fi ;;
+  auto)
+    saved=$(cat "$PREF_FILE" 2>/dev/null)
+    case "$saved" in extend|extend4k|mirror|internal|external|external4k) mode="$saved" ;; *) mode=extend ;; esac
+    if is_wayland; then
+      apply_wayland "$mode" auto
+    else
+      if xrandr --query | grep -qE "^(HDMI|DP).* connected"; then apply_x11 "$mode"; else apply_x11 internal; fi
+    fi ;;
+  extend|extend4k|mirror|internal|external|external4k)
+    if is_wayland; then apply_wayland "$1"; else apply_x11 "$1"; fi || exit 1
+    save_pref "$1" ;;
+  *)
+    echo "用法: w603e-display {extend|extend4k|mirror|internal|external|external4k|auto|status}" >&2
+    exit 1 ;;
+esac

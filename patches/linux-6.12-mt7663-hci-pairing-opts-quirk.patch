@@ -1,0 +1,26 @@
+diff --git a/net/bluetooth/hci_sync.c b/net/bluetooth/hci_sync.c
+index f79b38603..d2769cbb0 100644
+--- a/net/bluetooth/hci_sync.c
++++ b/net/bluetooth/hci_sync.c
+@@ -4676,11 +4676,19 @@ static int hci_read_local_codecs_sync(struct hci_dev *hdev)
+ /* Read local pairing options if the HCI command is supported */
+ static int hci_read_local_pairing_opts_sync(struct hci_dev *hdev)
+ {
++	int err;
++
+ 	if (!(hdev->commands[41] & 0x08))
+ 		return 0;
+ 
+-	return __hci_cmd_sync_status(hdev, HCI_OP_READ_LOCAL_PAIRING_OPTS,
+-				     0, NULL, HCI_CMD_TIMEOUT);
++	err = __hci_cmd_sync_status(hdev, HCI_OP_READ_LOCAL_PAIRING_OPTS,
++				    0, NULL, HCI_CMD_TIMEOUT);
++	/* MT7661/MT7663 firmware advertises the command but rejects it
++	 * (Unknown Command or Command Disallowed); treat as unsupported.
++	 */
++	if (err == -EBADRQC || err == -EBUSY)
++		return 0;
++	return err;
+ }
+ 
+ /* Get MWS transport configuration if the HCI command is supported */

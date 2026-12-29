@@ -1,0 +1,55 @@
+--- a/smbcontext.cpp
++++ b/smbcontext.cpp
+@@ -35,6 +35,8 @@
+     /* Enable Kerberos support */
+     smbc_setOptionUseKerberos(m_context.get(), 1);
+     smbc_setOptionFallbackAfterKerberos(m_context.get(), 1);
++    // Do not silently turn an authentication failure into a guest tree.
++    smbc_setOptionNoAutoAnonymousLogin(m_context.get(), 1);
+ 
+     if (!smbc_init_context(m_context.get())) {
+         m_context.reset();
+--- a/smbauthenticator.cpp
++++ b/smbauthenticator.cpp
+@@ -50,11 +50,18 @@
+     QString s_username = QString::fromUtf8(username);
+     password[pwmaxlen - 1] = 0;
+     QString s_password = QString::fromUtf8(password);
++    // Explicit guest access must not re-use a named account from KWallet.
++    if (s_username == QLatin1String("anonymous") && s_password.isEmpty()) {
++        username[0] = password[0] = 0;
++        smbc_set_credentials_with_fallback(context, workgroup, username, password);
++        return;
++    }
+ 
+     KIO::AuthInfo info;
+     info.url = QUrl("smb:///");
+     info.url.setHost(s_server);
+-    info.url.setPath('/' + s_share);
++    // Share enumeration authenticates against IPC$, but KIO stores the server login at /.
++    info.url.setPath(s_share.compare(QLatin1String("IPC$"), Qt::CaseInsensitive) == 0 ? QStringLiteral("/") : ('/' + s_share));
+ 
+     // check this to see if we "really" need to authenticate...
+     if (SMBUrl(info.url).getType() == SMBURLTYPE_ENTIRE_NETWORK) {
+--- a/kio_smb_auth.cpp
++++ b/kio_smb_auth.cpp
+@@ -25,7 +25,7 @@
+     if (index > 1) {
+         share = share.left(index);
+     }
+-    if (share.at(0) == '/') {
++    if (share.startsWith('/')) {
+         share = share.mid(1);
+     }
+     info.url.setPath('/' + share);
+--- a/kio_smb_browse.cpp
++++ b/kio_smb_browse.cpp
+@@ -145,7 +145,7 @@
+     case SMBURLTYPE_SHARE_OR_PATH: {
+         int ret = browse_stat_path(m_current_url, udsentry);
+ 
+-        if (ret == EPERM || ret == EACCES || workaroundEEXIST(ret)) {
++        if (ret == EPERM || ret == EACCES || ret == EINVAL || workaroundEEXIST(ret)) {
+             SMBUrl smbUrl(url);
+ 
+             const int passwordError = checkPassword(smbUrl);

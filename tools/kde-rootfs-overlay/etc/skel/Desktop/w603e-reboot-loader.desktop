@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=重启到 Loader 模式
+Name[en]=Reboot to Loader Mode
+Comment=输入管理员密码后写入内核 reboot-mode=loader 并重启进入 Rockchip Loader
+Exec=/usr/local/bin/w603e-reboot-loader
+Icon=system-reboot
+Terminal=false
+Categories=System;Utility;
+StartupNotify=false

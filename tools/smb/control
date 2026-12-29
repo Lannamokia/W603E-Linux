@@ -1,0 +1,9 @@
+Package: w603e-smb-connect
+Version: 1.0-1
+Section: net
+Priority: optional
+Architecture: all
+Maintainer: W603E Linux <w603e@localhost>
+Depends: python3 (>= 3.9), python3-gi, gir1.2-gtk-3.0, gvfs-backends, gvfs-fuse, dolphin
+Description: Connect to account-specific SMB shares in Dolphin
+ Use the desktop GTK authentication dialog and the session GVfs mount.

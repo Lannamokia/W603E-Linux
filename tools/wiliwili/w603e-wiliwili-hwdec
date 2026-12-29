@@ -1,0 +1,155 @@
+#!/usr/bin/python3 -I
+"""Per-user W603E launcher; the bundled apply.sh owns the ABI and override checks."""
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import tempfile
+import time
+from threading import Thread
+
+import gi
+
+gi.require_version('Gtk', '3.0')
+from gi.repository import GLib, Gtk
+
+APP = 'cn.xfangfang.wiliwili'
+APPLY = '/usr/local/lib/w603e-wiliwili/apply.sh'
+TITLE = 'wiliwili 硬解助手'
+
+
+def run(*args):
+    result = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, encoding='utf-8', errors='replace')
+    if result.returncode:
+        raise RuntimeError(result.stdout.strip()[-1200:] or f'{args[0]} 退出码：{result.returncode}')
+    return result.stdout.splitlines()
+
+
+def ensure_closed(*, after_probe=False):
+    # The check runs two short-lived sandboxes under the same Flatpak ID.
+    # Their instances may still be listed briefly after systemd-run returns.
+    deadline = time.monotonic() + (6 if after_probe else 0)
+    while APP in run('/usr/bin/flatpak', 'ps', '--columns=application'):
+        if time.monotonic() >= deadline:
+            raise RuntimeError('请先完全退出 wiliwili，再双击硬解助手。不会强制关闭正在播放的视频。')
+        time.sleep(0.25)
+
+
+def enable_player(path):
+    # An empty first-launch profile is valid. Avoid logging or retaining a copy
+    # of the user's entire config, which may also contain private account data.
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if path.parent.resolve() != path.parent:
+        raise ValueError('配置目录是链接')
+    try:
+        original = path.lstat()
+    except FileNotFoundError:
+        original = None
+        config = {}
+    else:
+        if not stat.S_ISREG(original.st_mode) or original.st_uid != os.getuid():
+            raise ValueError('配置不是当前用户的普通文件')
+        config = json.loads(path.read_text(encoding='utf-8'))
+    if not isinstance(config, dict):
+        raise ValueError('未知配置格式')
+    if config.get('setting') is None:
+        config['setting'] = {}
+    settings = config['setting']
+    if not isinstance(settings, dict) or not isinstance(settings.get('player_hwdec', False), bool):
+        raise ValueError('未知硬解设置格式')
+    if settings.get('player_hwdec'):
+        return
+    settings['player_hwdec'] = True
+    data = json.dumps(config, ensure_ascii=False, indent=2, allow_nan=False) + '\n'
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode='w', encoding='utf-8', delete=False) as tmp:
+        temp = Path(tmp.name)
+        try:
+            tmp.write(data)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            if original is None:
+                os.link(temp, path)  # Don't replace a concurrent first launch.
+            else:
+                current = path.lstat()
+                if (current.st_ino, current.st_mtime_ns) != (original.st_ino, original.st_mtime_ns):
+                    raise ValueError('设置已发生变化')
+                temp.replace(path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def configure():
+    ensure_closed()
+    run('/bin/bash', APPLY)
+    try:
+        ensure_closed(after_probe=True)
+        enable_player(Path.home() / '.var/app' / APP / 'config/wiliwili/wiliwili_config.json')
+    except (OSError, ValueError, RuntimeError):
+        return ('驱动已配置，请手动开启硬解',
+                '没有更改播放器设置。请重启 wiliwili，在播放设置中开启硬件解码。')
+    return ('硬件解码已启用', '现在可以打开 wiliwili 播放视频。应用或运行时更新后，可再次双击助手复查兼容性。')
+
+
+class Assistant(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id='org.w603e.WiliwiliHwdec')
+        self.dialog = None
+
+    def do_activate(self):
+        if self.dialog:
+            self.dialog.present()
+            return
+        self.dialog = Gtk.MessageDialog(application=self, title=TITLE, text=TITLE)
+        self.dialog.set_icon_name('video-x-generic')
+        self.dialog.set_default_size(420, -1)
+        self.dialog.connect('response', self.respond)
+        self.dialog.connect('delete-event', lambda *_: self.busy)
+        self.action = self.dialog.add_button('安装并启用', Gtk.ResponseType.ACCEPT)
+        self.close_button = self.dialog.add_button('关闭', Gtk.ResponseType.CLOSE)
+        self.dialog.show_all()
+        self.start(False)
+
+    def display(self, title, body, ask=False, busy=False):
+        self.busy = busy
+        self.dialog.set_deletable(not busy)
+        self.dialog.set_property('text', title)
+        self.dialog.format_secondary_text(body)
+        self.action.set_visible(ask)
+        self.close_button.set_visible(not busy)
+        self.close_button.set_label('取消' if ask else '关闭')
+        self.dialog.present()
+        return GLib.SOURCE_REMOVE
+
+    def respond(self, dialog, response):
+        if not self.busy:
+            if response == Gtk.ResponseType.ACCEPT:
+                self.start(True)
+            else:
+                dialog.destroy()
+
+    def start(self, install):
+        if install:
+            self.display('正在安装 wiliwili…', '正在从 Flathub 下载应用和运行时，请保持网络连接。', busy=True)
+        else:
+            self.display('正在检查 wiliwili…', '将验证 FFmpeg 兼容性并配置硬件解码。', busy=True)
+        Thread(target=self.worker, args=(install,), daemon=True).start()
+
+    def worker(self, install):
+        try:
+            if install:
+                run('/usr/bin/flatpak', 'install', '--system', '--noninteractive', '-y', 'flathub', APP)
+                GLib.idle_add(self.display, '正在配置硬件解码…', '正在验证 FFmpeg 兼容性。', False, True)
+            elif APP not in run('/usr/bin/flatpak', 'list', '--app', '--columns=application'):
+                GLib.idle_add(self.display, '尚未安装 wiliwili',
+                              '是否从系统 Flathub 源下载 wiliwili 和所需运行时，并为当前用户启用硬解？需要联网，可能需要管理员授权。', True)
+                return
+            result = configure()
+        except (OSError, RuntimeError) as exc:
+            result = ('未能完成硬解配置', str(exc))
+        GLib.idle_add(self.display, *result)
+
+
+if __name__ == '__main__':
+    raise SystemExit(Assistant().run())

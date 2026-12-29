@@ -1,0 +1,1090 @@
+--- a/rockchip_drv_video.c
++++ b/rockchip_drv_video.c
+@@ -50,12 +50,15 @@
+ #include <errno.h>
+ 
+ #include "h264.h"
++#include <linux/dma-buf.h>
++#include <dlfcn.h>
++#include "pixels.h"
+ 
+ /* ── logging ─────────────────────────────────────────────────── */
+ static FILE *g_log_fp = NULL;
+ static void log_init(void) {
+     const char *p = getenv("RK_VAAPI_LOG");
+-    if (p && *p) g_log_fp = fopen(p, "a");
++    if (p && *p && !g_log_fp) g_log_fp = fopen(p, "a");
+ }
+ #define LOG(fmt, ...) do { if (g_log_fp) { \
+     fprintf(g_log_fp, "[rk-vaapi pid=%d] " fmt "\n", getpid(), ##__VA_ARGS__); \
+@@ -110,7 +113,6 @@
+     /* HEVC: VPS/SPS/PPS captured from FFmpeg by w603e-hevc-ps preload shim */
+     uint8_t     *hevc_ps;
+     size_t       hevc_ps_len;
+-    time_t       hevc_ps_mtime;
+     bool         hevc_ps_sent;
+ } RKContext;
+ 
+@@ -118,26 +120,13 @@
+     bool         used;
+     int          width, height;
+ 
+-    /* filled after decode */
+-    MppFrame     frame;          /* always NULL (kept for ABI compat) */
+-    int          prime_fd;       /* dup'd fd to pvptr, stable for surface lifetime */
+-    int          hstride;
+-    int          vstride;
+-
+-    /* Dedicated per-surface DMA-BUF used as permanent output buffer.
+-     * Decoded pixels are copied here in assign_mpp_frame so MPP can
+-     * immediately reuse its internal 3-buffer pool, preventing the
+-     * buffer aliasing that causes wrong frames in Firefox's compositor.
+-     * Also serves as the pre-decode placeholder for ExportSurfaceHandle
+-     * capability probes (Firefox DMABUF probe before any decode). */
+-    void          *pvptr;        /* mmap of the per-surface dma-buf */
+-    size_t         pvsize;
+-
+-    MppFrameFormat fmt;     /* pixel format of last decoded frame (0 = NV12 default) */
+-    bool         decoded;
+-    VAContextID  ctx_id;   /* context currently decoding into this surface */
+-    pthread_mutex_t  lock;
+-    pthread_cond_t   cond;
++    int prime_fd;
++    int pitch, rows;
++    void *pvptr;
++    size_t pvsize;
++    bool ten, decoded, failed;
++    VAContextID ctx_id;
++    uint64_t serial;
+ } RKSurface;
+ 
+ typedef struct {
+@@ -146,9 +135,15 @@
+     unsigned int   size;
+     unsigned int   num_elements;
+     void          *data;
++    bool derived, mapped;
++    int dma_fd, handle;
++    unsigned refs;
++    VAImage image;
+ } RKBuffer;
+ 
+ typedef struct {
++    pthread_mutex_t mutex;
++    uint64_t serial;
+     RKConfig   configs [MAX_CONFIGS];
+     RKContext  contexts[MAX_CONTEXTS];
+     RKSurface  surfaces[MAX_SURFACES];
+@@ -210,27 +205,56 @@
+ 
+ /* ── VADriverVTable implementations ──────────────────────────── */
+ 
++/* One short critical section per VA operation, including MPP access. The
++ * sync wait releases it between polls and revalidates the surface serial.
++ * Never retain MPP pointers across that unlock (VLC tears down in parallel). */
++static void unlock_driver(RKDriver **d) { pthread_mutex_unlock(&(*d)->mutex); }
++#define LOCK_DRIVER(ctx) \
++    RKDriver *d __attribute__((cleanup(unlock_driver))) = drv_from_ctx(ctx); \
++    pthread_mutex_lock(&d->mutex)
++
++static bool dma_sync(int fd, uint64_t flags) {
++    struct dma_buf_sync arg = { .flags = flags };
++    int r;
++    do r = ioctl(fd, DMA_BUF_IOCTL_SYNC, &arg); while (r && (errno == EINTR || errno == EAGAIN));
++    return r == 0;
++}
++
++static void release_buffer(RKBuffer *b) {
++    if (b->derived) {
++        if (b->mapped) dma_sync(b->dma_fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_RW);
++        if (b->refs) close(b->handle);
++        munmap(b->data, b->size);
++        close(b->dma_fd);
++    } else free(b->data);
++    memset(b, 0, sizeof(*b));
++}
++
++static void release_context(RKContext *c) {
++    if (c->mpp) {
++        c->mpi->reset(c->mpp);
++        mpp_destroy(c->mpp);
++    }
++    free(c->hevc_ps);
++    memset(c, 0, sizeof(*c));
++}
++
++static void release_surface(RKSurface *s) {
++    if (s->prime_fd >= 0) close(s->prime_fd);
++    if (s->pvptr) munmap(s->pvptr, s->pvsize);
++    memset(s, 0, sizeof(*s));
++}
++
+ static VAStatus rk_Terminate(VADriverContextP ctx) {
+-    LOG("Terminate: cleaning up driver");
+     RKDriver *d = drv_from_ctx(ctx);
+     if (!d) return VA_STATUS_SUCCESS;
+-
+-    /* destroy any leftover objects */
+-    for (int i = 0; i < MAX_SURFACES; i++) {
+-        if (!d->surfaces[i].used) continue;
+-        if (d->surfaces[i].frame) mpp_frame_deinit(&d->surfaces[i].frame);
+-        if (d->surfaces[i].prime_fd >= 0) close(d->surfaces[i].prime_fd);
+-        if (d->surfaces[i].pvptr) munmap(d->surfaces[i].pvptr, d->surfaces[i].pvsize);
+-        pthread_cond_destroy(&d->surfaces[i].cond);
+-        pthread_mutex_destroy(&d->surfaces[i].lock);
+-    }
+-    for (int i = 0; i < MAX_CONTEXTS; i++) {
+-        if (!d->contexts[i].used) continue;
+-        if (d->contexts[i].mpp) mpp_destroy(d->contexts[i].mpp);
+-    }
+-    for (int i = 0; i < MAX_BUFFERS; i++) {
+-        if (d->buffers[i].used) free(d->buffers[i].data);
+-    }
++    for (int i = 0; i < MAX_CONTEXTS; i++)
++        if (d->contexts[i].used) release_context(&d->contexts[i]);
++    for (int i = 0; i < MAX_BUFFERS; i++)
++        if (d->buffers[i].used) release_buffer(&d->buffers[i]);
++    for (int i = 0; i < MAX_SURFACES; i++)
++        if (d->surfaces[i].used) release_surface(&d->surfaces[i]);
++    pthread_mutex_destroy(&d->mutex);
+     free(d);
+     ctx->pDriverData = NULL;
+     return VA_STATUS_SUCCESS;
+@@ -296,7 +320,7 @@
+                                  VAProfile profile, VAEntrypoint entrypoint,
+                                  VAConfigAttrib *attribs, int n_attribs,
+                                  VAConfigID *out_id) {
+-    RKDriver *d = drv_from_ctx(ctx);
++    LOCK_DRIVER(ctx);
+     LOG("CreateConfig: profile=%d entrypoint=%d n_attribs=%d",
+         profile, entrypoint, n_attribs);
+ 
+@@ -323,7 +347,7 @@
+ }
+ 
+ static VAStatus rk_DestroyConfig(VADriverContextP ctx, VAConfigID id) {
+-    RKDriver *d = drv_from_ctx(ctx);
++    LOCK_DRIVER(ctx);
+     RKConfig *c = config_by_id(d, id);
+     if (!c) return VA_STATUS_ERROR_INVALID_CONFIG;
+     c->used = false;
+@@ -335,7 +359,7 @@
+                                           VAProfile *profile,
+                                           VAEntrypoint *entrypoint,
+                                           VAConfigAttrib *attribs, int *n) {
+-    RKDriver *d = drv_from_ctx(ctx);
++    LOCK_DRIVER(ctx);
+     RKConfig *c = config_by_id(d, id);
+     if (!c) return VA_STATUS_ERROR_INVALID_CONFIG;
+     *profile = c->profile;
+@@ -348,98 +372,53 @@
+     return VA_STATUS_SUCCESS;
+ }
+ 
+-/* vaCreateSurfaces (old API, redirected) */
+-static VAStatus rk_CreateSurfaces(VADriverContextP ctx,
+-                                   int width, int height, int format,
+-                                   int n, VASurfaceID *ids) {
+-    RKDriver *d = drv_from_ctx(ctx);
+-    (void)format;
+-
+-    int allocated = 0;
+-    for (int s = 0; s < n; s++) {
+-        unsigned i;
+-        for (i = 0; i < MAX_SURFACES; i++) {
+-            if (!d->surfaces[i].used) break;
+-        }
+-        if (i == MAX_SURFACES) {
+-            /* roll back — must free placeholder buffers before zeroing */
+-            for (int j = 0; j < allocated; j++) {
+-                unsigned idx = ids[j] - SURFACE_ID_BASE;
+-                RKSurface *rb = &d->surfaces[idx];
+-                if (rb->prime_fd >= 0) close(rb->prime_fd);
+-                if (rb->pvptr) munmap(rb->pvptr, rb->pvsize);
+-                pthread_mutex_destroy(&rb->lock);
+-                pthread_cond_destroy(&rb->cond);
+-                memset(rb, 0, sizeof(RKSurface));
+-            }
+-            return VA_STATUS_ERROR_ALLOCATION_FAILED;
+-        }
+-        RKSurface *surf = &d->surfaces[i];
+-        memset(surf, 0, sizeof(*surf));
+-        surf->used     = true;
+-        surf->width    = width;
+-        surf->height   = height;
+-        surf->prime_fd = -1;
+-
+-        /* Allocate the per-surface DMA-BUF directly from /dev/dma_heap/system.
+-         * (Using MPP buffer groups here leaked fds and exhausted the fd table
+-         * during long streams where surfaces are created/destroyed rapidly.) */
+-        {
+-            unsigned hs = (unsigned)((width  + 15) & ~15);
+-            unsigned vs = (unsigned)((height + 15) & ~15);
+-            size_t sz = (size_t)hs * vs * 3;
+-            static int heap_fd = -1;
+-            if (heap_fd < 0)
+-                heap_fd = open("/dev/dma_heap/system", O_RDWR | O_CLOEXEC);
+-            int alloc_fd = -1;
+-            if (heap_fd >= 0) {
+-                struct rk_dma_heap_allocation_data data;
+-                memset(&data, 0, sizeof(data));
+-                data.len = sz;
+-                data.fd_flags = O_RDWR | O_CLOEXEC;
+-                if (ioctl(heap_fd, RK_DMA_HEAP_IOCTL_ALLOC, &data) == 0)
+-                    alloc_fd = (int)data.fd;
+-            }
+-            if (alloc_fd >= 0) {
+-                void *ptr = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_SHARED, alloc_fd, 0);
+-                if (ptr != MAP_FAILED) {
+-                    surf->pvptr     = ptr;
+-                    surf->pvsize    = sz;
+-                    surf->prime_fd  = alloc_fd;
+-                    surf->hstride   = (int)hs;
+-                    surf->vstride   = (int)vs;
+-                    LOG("CreateSurfaces: surface %ux%u placeholder prime_fd=%d",
+-                        (unsigned)width, (unsigned)height, surf->prime_fd);
+-                } else {
+-                    close(alloc_fd);
+-                    LOG("CreateSurfaces: mmap placeholder failed errno=%d", errno);
+-                }
+-            } else {
+-                LOG("CreateSurfaces: dma_heap alloc failed, prime_fd=-1");
+-            }
+-        }
+-
+-        pthread_mutex_init(&surf->lock, NULL);
+-        pthread_cond_init(&surf->cond, NULL);
+-        ids[s] = SURFACE_ID_BASE + i;
+-        allocated++;
+-    }
+-    return VA_STATUS_SUCCESS;
+-}
+-
+-static VAStatus rk_DestroySurfaces(VADriverContextP ctx,
+-                                    VASurfaceID *list, int n) {
+-    LOG("DestroySurfaces: n=%d", n);
+-    RKDriver *d = drv_from_ctx(ctx);
++/* VLC probes a pool of 36 images, but only actually uses a subset. */
++static bool ensure_dma(RKSurface *s) {
++    if (s->pvptr) return true;
++    int heap = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
++    if (heap < 0) return false;
++    struct rk_dma_heap_allocation_data data = { .len = s->pvsize, .fd_flags = O_RDWR | O_CLOEXEC };
++    int ret = ioctl(heap, RK_DMA_HEAP_IOCTL_ALLOC, &data);
++    close(heap);
++    if (ret) return false;
++    void *p = mmap(NULL, s->pvsize, PROT_READ | PROT_WRITE, MAP_SHARED, data.fd, 0);
++    if (p == MAP_FAILED) { close(data.fd); return false; }
++    s->pvptr = p;
++    s->prime_fd = data.fd;
++    return true;
++}
++
++static bool valid_dimensions(int w, int h) {
++    return w > 0 && w <= 4096 && h > 0 && h <= 2304 && !((w | h) & 1);
++}
++
++static VAStatus rk_CreateSurfaces(VADriverContextP ctx, int width, int height,
++                                  int format, int n, VASurfaceID *ids) {
++    LOCK_DRIVER(ctx);
++    bool ten = format == VA_RT_FORMAT_YUV420_10;
++    if (!ten && format != VA_RT_FORMAT_YUV420) return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
++    if (!valid_dimensions(width, height)) return VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED;
++    if (!ids || n <= 0) return VA_STATUS_ERROR_INVALID_PARAMETER;
++    int count = 0;
++    for (unsigned i = 0; i < MAX_SURFACES && count < n; ++i) {
++        RKSurface *s = &d->surfaces[i];
++        if (s->used) continue;
++        *s = (RKSurface){ .used = true, .width = width, .height = height,
++            .ten = ten, .prime_fd = -1, .serial = ++d->serial,
++            .pitch = ((width + 63) & ~63) * (ten ? 2 : 1), .rows = (height + 15) & ~15 };
++        s->pvsize = (size_t)s->pitch * s->rows * 3 / 2;
++        ids[count++] = SURFACE_ID_BASE + i;
++    }
++    if (count == n) return VA_STATUS_SUCCESS;
++    while (count) release_surface(surface_by_id(d, ids[--count]));
++    return VA_STATUS_ERROR_ALLOCATION_FAILED;
++}
++
++static VAStatus rk_DestroySurfaces(VADriverContextP ctx, VASurfaceID *list, int n) {
++    LOCK_DRIVER(ctx);
+     for (int i = 0; i < n; i++) {
+         RKSurface *s = surface_by_id(d, list[i]);
+-        if (!s) continue;
+-        if (s->frame)      mpp_frame_deinit(&s->frame);
+-        if (s->pvptr)      { munmap(s->pvptr, s->pvsize); s->pvptr = NULL; s->pvsize = 0; }
+-        if (s->prime_fd >= 0) { close(s->prime_fd); s->prime_fd = -1; }
+-        pthread_cond_destroy(&s->cond);
+-        pthread_mutex_destroy(&s->lock);
+-        memset(s, 0, sizeof(*s));
++        if (s) release_surface(s);
+     }
+     return VA_STATUS_SUCCESS;
+ }
+@@ -454,6 +433,11 @@
+     LOG("CreateSurfaces2: %ux%u fmt=0x%x n=%u n_attribs=%u",
+         width, height, format, n, n_attribs);
+     for (unsigned i = 0; i < n_attribs; i++) {
++        if (attribs[i].type == VASurfaceAttribPixelFormat &&
++            (unsigned)attribs[i].value.value.i != (format == VA_RT_FORMAT_YUV420_10 ? VA_FOURCC_P010 : VA_FOURCC_NV12))
++            return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
++        if (attribs[i].type == VASurfaceAttribMemoryType && attribs[i].value.value.i != VA_SURFACE_ATTRIB_MEM_TYPE_VA)
++            return VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE;
+         LOG("  attrib[%u] type=%d flags=%d value=0x%x",
+             i, attribs[i].type, attribs[i].flags,
+             attribs[i].value.type == VAGenericValueTypeInteger
+@@ -469,7 +453,7 @@
+                                   int flag,
+                                   VASurfaceID *targets, int n_targets,
+                                   VAContextID *out_id) {
+-    RKDriver *d = drv_from_ctx(ctx);
++    LOCK_DRIVER(ctx);
+     (void)flag; (void)targets; (void)n_targets;
+ 
+     RKConfig *cfg = config_by_id(d, config_id);
+@@ -513,7 +497,7 @@
+          * input) → TIMEOUT → NS_ERROR_DOM_MEDIA_FATAL_ERR on YouTube.
+          * fast_out emits each frame as soon as it is decoded; the client does
+          * its own reordering, and assign_mpp_frame maps by PTS. */
+-        if (coding == MPP_VIDEO_CodingAVC)
++        if (coding == MPP_VIDEO_CodingAVC || coding == MPP_VIDEO_CodingHEVC)
+             mpp_dec_cfg_set_u32(dec_cfg, "base:fast_out", 1);
+         c->mpi->control(c->mpp, MPP_DEC_SET_CFG, dec_cfg);
+         mpp_dec_cfg_deinit(dec_cfg);
+@@ -537,11 +521,16 @@
+ 
+ static VAStatus rk_DestroyContext(VADriverContextP ctx, VAContextID id) {
+     LOG("DestroyContext: ctx=0x%x", id);
+-    RKDriver *d = drv_from_ctx(ctx);
++    LOCK_DRIVER(ctx);
+     RKContext *c = context_by_id(d, id);
+     if (!c) return VA_STATUS_ERROR_INVALID_CONTEXT;
+-    if (c->mpp) mpp_destroy(c->mpp);
+-    memset(c, 0, sizeof(*c));
++    for (int i = 0; i < MAX_SURFACES; i++) {
++        RKSurface *s = &d->surfaces[i];
++        if (s->ctx_id != id) continue;
++        if (!s->decoded) s->failed = true;
++        s->ctx_id = 0;
++    }
++    release_context(c);
+     return VA_STATUS_SUCCESS;
+ }
+ 
+@@ -552,7 +541,7 @@
+                                  unsigned int num_elements,
+                                  void *data,
+                                  VABufferID *out_id) {
+-    RKDriver *d = drv_from_ctx(ctx);
++    LOCK_DRIVER(ctx);
+     (void)context;
+ 
+     for (unsigned i = 0; i < MAX_BUFFERS; i++) {
+@@ -577,33 +566,44 @@
+ 
+ static VAStatus rk_BufferSetNumElements(VADriverContextP ctx,
+                                          VABufferID id, unsigned int n) {
+-    RKDriver *d = drv_from_ctx(ctx);
++    LOCK_DRIVER(ctx);
+     RKBuffer *b = buffer_by_id(d, id);
+     if (!b) return VA_STATUS_ERROR_INVALID_BUFFER;
++    if (n > b->num_elements) return VA_STATUS_ERROR_INVALID_PARAMETER;
+     b->num_elements = n;
+     return VA_STATUS_SUCCESS;
+ }
+ 
+ static VAStatus rk_MapBuffer(VADriverContextP ctx,
+                               VABufferID id, void **ptr) {
+-    RKDriver *d = drv_from_ctx(ctx);
++    LOCK_DRIVER(ctx);
+     RKBuffer *b = buffer_by_id(d, id);
+     if (!b) return VA_STATUS_ERROR_INVALID_BUFFER;
++    if (b->derived) {
++        if (b->mapped || b->refs || !dma_sync(b->dma_fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_RW))
++            return VA_STATUS_ERROR_OPERATION_FAILED;
++        b->mapped = true;
++    }
+     *ptr = b->data;
+     return VA_STATUS_SUCCESS;
+ }
+ 
+ static VAStatus rk_UnmapBuffer(VADriverContextP ctx, VABufferID id) {
+-    (void)ctx; (void)id;
+-    return VA_STATUS_SUCCESS;
+-}
+-
+-static VAStatus rk_DestroyBuffer(VADriverContextP ctx, VABufferID id) {
+-    RKDriver *d = drv_from_ctx(ctx);
++    LOCK_DRIVER(ctx);
+     RKBuffer *b = buffer_by_id(d, id);
+     if (!b) return VA_STATUS_ERROR_INVALID_BUFFER;
+-    free(b->data);
+-    memset(b, 0, sizeof(*b));
++    if (b->derived && b->mapped) {
++        b->mapped = false;
++        if (!dma_sync(b->dma_fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_RW)) return VA_STATUS_ERROR_OPERATION_FAILED;
++    }
++    return VA_STATUS_SUCCESS;
++}
++
++static VAStatus rk_DestroyBuffer(VADriverContextP ctx, VABufferID id) {
++    LOCK_DRIVER(ctx);
++    RKBuffer *b = buffer_by_id(d, id);
++    if (!b) return VA_STATUS_ERROR_INVALID_BUFFER;
++    release_buffer(b);
+     return VA_STATUS_SUCCESS;
+ }
+ 
+@@ -611,7 +611,7 @@
+                                  VAContextID ctx_id,
+                                  VASurfaceID render_target) {
+     LOG("BeginPicture: ctx=0x%x surface=0x%x", ctx_id, render_target);
+-    RKDriver  *d = drv_from_ctx(ctx);
++    LOCK_DRIVER(ctx);
+     RKContext *c = context_by_id(d, ctx_id);
+     if (!c) return VA_STATUS_ERROR_INVALID_CONTEXT;
+ 
+@@ -619,28 +619,23 @@
+     c->n_pending     = 0;
+     memset(&c->iq, 0, sizeof(c->iq));
+ 
+-    /* Reset surface state for this decode cycle.  pvptr/prime_fd are kept
+-     * intact so ExportSurfaceHandle always returns a valid fd (the previous
+-     * decoded frame or the initial placeholder). assign_mpp_frame copies the
+-     * new decoded pixels into pvptr without touching prime_fd. */
+     RKSurface *s = surface_by_id(d, render_target);
+-    if (s) {
+-        pthread_mutex_lock(&s->lock);
+-        s->decoded = false;
+-        s->ctx_id  = ctx_id;
+-        pthread_mutex_unlock(&s->lock);
+-    }
++    if (!s) return VA_STATUS_ERROR_INVALID_SURFACE;
++    s->serial = ++d->serial;
++    s->decoded = s->failed = false;
++    s->ctx_id = ctx_id;
+     return VA_STATUS_SUCCESS;
+ }
+ 
+ static VAStatus rk_RenderPicture(VADriverContextP ctx,
+                                   VAContextID ctx_id,
+                                   VABufferID *buffers, int n) {
+-    RKDriver  *d = drv_from_ctx(ctx);
++    LOCK_DRIVER(ctx);
+     RKContext *c = context_by_id(d, ctx_id);
+     if (!c) return VA_STATUS_ERROR_INVALID_CONTEXT;
+ 
+-    for (int i = 0; i < n && c->n_pending < 64; i++) {
++    if (n < 0 || n > 64 - c->n_pending) return VA_STATUS_ERROR_MAX_NUM_EXCEEDED;
++    for (int i = 0; i < n; i++) {
+         c->pending[c->n_pending++] = buffers[i];
+         /* Snapshot VAPictureParameterBufferH264 immediately */
+         RKBuffer *b = buffer_by_id(d, buffers[i]);
+@@ -648,7 +643,7 @@
+             if (b->size < sizeof(c->iq) || !b->data) return VA_STATUS_ERROR_INVALID_BUFFER;
+             memcpy(&c->iq, b->data, offsetof(VAIQMatrixBufferH264, va_reserved));
+         }
+-        if (b && b->type == VAPictureParameterBufferType &&
++        if (b && b->type == VAPictureParameterBufferType && b->size >= sizeof(c->last_pp) &&
+             c->coding == MPP_VIDEO_CodingAVC) {
+             memcpy(&c->last_pp, b->data,
+                    sizeof(VAPictureParameterBufferH264));
+@@ -703,42 +698,24 @@
+     int            fvs    = (int)mpp_frame_get_ver_stride(frame);
+     MppFrameFormat ffmt   = mpp_frame_get_fmt(frame);
+ 
+-    int  copy_w = fwidth  > 0 ? fwidth  : s->width;
+-    int  copy_h = fheight > 0 ? fheight : s->height;
+-    int  src_hs = fhs > 0 ? fhs : copy_w;
+-    int  src_vs = fvs > 0 ? fvs : copy_h;
+-    bool i10    = MPP_FRAME_FMT_IS_YUV_10BIT(ffmt);
+-    int  bpp    = i10 ? 2 : 1;
+-    int  copied = 0;
+-    void *src = buf ? mpp_buffer_get_ptr(buf) : NULL;
+-    void *dst = s->pvptr;
+-    if (src && dst) {
+-        const uint8_t *sy = (const uint8_t *)src;
+-        uint8_t       *dy = (uint8_t       *)dst;
+-        for (int r = 0; r < copy_h; r++)
+-            memcpy(dy + (size_t)r * src_hs * bpp,
+-                   sy + (size_t)r * src_hs * bpp,
+-                   (size_t)src_hs * bpp);
+-        const uint8_t *su = sy + (size_t)src_hs * src_vs * bpp;
+-        uint8_t       *du = dy + (size_t)src_hs * src_vs * bpp;
+-        for (int r = 0; r < copy_h / 2; r++)
+-            memcpy(du + (size_t)r * src_hs * bpp,
+-                   su + (size_t)r * src_hs * bpp,
+-                   (size_t)src_hs * bpp);
+-        copied = 1;
++    bool copied = false;
++    unsigned fmt = ffmt & MPP_FRAME_FMT_MASK;
++    if (buf && s->ctx_id == CONTEXT_ID_BASE + (unsigned)(c - d->contexts) &&
++        !MPP_FRAME_FMT_IS_FBC(ffmt) && !MPP_FRAME_FMT_IS_TILE(ffmt) &&
++        fmt == (s->ten ? MPP_FMT_YUV420SP_10BIT : MPP_FMT_YUV420SP) &&
++        fwidth <= ((s->width + 63) & ~63) && fheight <= s->rows &&
++        ensure_dma(s) && mpp_buffer_sync_ro_begin(buf) == MPP_OK) {
++        if (dma_sync(s->prime_fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE)) {
++            copied = copy420(s->pvptr, s->pvsize, s->pitch, s->rows,
++                             mpp_buffer_get_ptr(buf), mpp_buffer_get_size(buf),
++                             fhs, fvs, fwidth, fheight, s->ten);
++            if (!dma_sync(s->prime_fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE)) copied = false;
++        }
++        if (mpp_buffer_sync_ro_end(buf) != MPP_OK) copied = false;
+     }
+     mpp_frame_deinit(&frame);
+-
+-    pthread_mutex_lock(&s->lock);
+-    s->frame  = NULL;
+-    s->fmt    = ffmt;
+-    if (fwidth  > 0) s->width   = fwidth;
+-    if (fheight > 0) s->height  = fheight;
+-    if (fhs     > 0) s->hstride = fhs;
+-    if (fvs     > 0) s->vstride = fvs;
+-    s->decoded  = true;
+-    pthread_cond_signal(&s->cond);
+-    pthread_mutex_unlock(&s->lock);
++    s->decoded = copied;
++    s->failed = !copied;
+     LOG("assign_mpp_frame: surface=0x%x prime_fd=%d MPP %dx%d stride=%dx%d fmt=0x%x copied=%d",
+         (unsigned)sid, s->prime_fd, fwidth, fheight, fhs, fvs, (unsigned)ffmt, copied);
+ }
+@@ -834,17 +811,8 @@
+ #undef PKT_APPEND
+ 
+     if (!pkt_sz) {
+-        LOG("do_h264_decode: no slice data, marking surface 0x%x decoded",
+-            (unsigned)c->render_target);
+         free(pkt_data);
+-        RKSurface *tgt = surface_by_id(d, c->render_target);
+-        if (tgt) {
+-            pthread_mutex_lock(&tgt->lock);
+-            tgt->decoded = true;
+-            pthread_cond_signal(&tgt->cond);
+-            pthread_mutex_unlock(&tgt->lock);
+-        }
+-        return VA_STATUS_SUCCESS;
++        return VA_STATUS_ERROR_DECODING_ERROR;
+     }
+ 
+     /* Pre-drain: consume frames MPP already has ready from previous packets */
+@@ -885,21 +853,7 @@
+         return VA_STATUS_ERROR_DECODING_ERROR;
+     }
+ 
+-    for (int tries = 0; tries < 100; tries++) {
+-        RKSurface *tgt = surface_by_id(d, c->render_target);
+-        if (tgt) {
+-            pthread_mutex_lock(&tgt->lock);
+-            bool done = tgt->decoded;
+-            pthread_mutex_unlock(&tgt->lock);
+-            if (done) break;
+-        }
+-        MppFrame frame = NULL;
+-        if (c->mpi->decode_get_frame(c->mpp, &frame) == MPP_OK && frame)
+-            assign_mpp_frame(frame, c, d);
+-        else
+-            usleep(1000);
+-    }
+-
++    /* The GL exporter drains on demand; let decode overlap presentation. */
+     return VA_STATUS_SUCCESS;
+ }
+ 
+@@ -925,29 +879,17 @@
+     }
+ }
+ 
+-static void hevc_load_ps(RKContext *c)
++static void hevc_load_ps(RKContext *c, const uint8_t *slice, size_t n)
+ {
+-    char path[128];
+-    snprintf(path, sizeof(path), "/dev/shm/w603e-hevc-ps-%d", (int)getpid());
+-    struct stat st;
+-    if (stat(path, &st) != 0) return;
+-    if (st.st_size <= 0 || st.st_size > 65536) return;
+-    if (c->hevc_ps && c->hevc_ps_mtime == st.st_mtime &&
+-        c->hevc_ps_len == (size_t)st.st_size)
+-        return;
+-    FILE *f = fopen(path, "rb");
+-    if (!f) return;
+-    uint8_t *buf = malloc((size_t)st.st_size);
+-    if (!buf) { fclose(f); return; }
+-    size_t n = fread(buf, 1, (size_t)st.st_size, f);
+-    fclose(f);
+-    if (n < 4) { free(buf); return; }
++    size_t (*get_ps)(const uint8_t *, size_t, uint8_t **) = dlsym(RTLD_DEFAULT, "w603e_vlc_ps");
++    if (!get_ps) return;
++    uint8_t *ps = NULL;
++    size_t len = get_ps(slice, n, &ps);
++    if (!len) return;
+     free(c->hevc_ps);
+-    c->hevc_ps = buf;
+-    c->hevc_ps_len = n;
+-    c->hevc_ps_mtime = st.st_mtime;
+-    c->hevc_ps_sent = false;
+-    LOG("hevc_load_ps: loaded %zu bytes of VPS/SPS/PPS", n);
++    c->hevc_ps = ps;
++    c->hevc_ps_len = len;
++    LOG("hevc_load_ps: loaded %zu bytes of VPS/SPS/PPS", len);
+ }
+ 
+ /* For VP9 / HEVC / AV1: slice data is already a complete coded picture */
+@@ -978,11 +920,13 @@
+             const uint8_t *s = (const uint8_t *)b->data;
+             unsigned nt = (s[0] >> 1) & 0x3F;
+             hevc_rap = (nt >= 16 && nt <= 21);
++            if (is_hevc && (hevc_rap || !c->hevc_ps_sent))
++                hevc_load_ps(c, s, b->size);
+             have_slice = true;
+         }
+     }
+     if (is_hevc && have_slice) {
+-        hevc_load_ps(c);
++        if (!c->hevc_ps) { LOG("HEVC: missing parameter sets"); return VA_STATUS_ERROR_DECODING_ERROR; }
+         if (c->hevc_ps && (hevc_rap || !c->hevc_ps_sent)) {
+             PKT_APPEND(c->hevc_ps, c->hevc_ps_len);
+             c->hevc_ps_sent = true;
+@@ -1000,17 +944,8 @@
+ #undef PKT_APPEND
+ 
+     if (!pkt_sz) {
+-        LOG("do_generic_decode: no slice data, marking surface 0x%x decoded",
+-            (unsigned)c->render_target);
+         free(pkt_data);
+-        RKSurface *tgt = surface_by_id(d, c->render_target);
+-        if (tgt) {
+-            pthread_mutex_lock(&tgt->lock);
+-            tgt->decoded = true;
+-            pthread_cond_signal(&tgt->cond);
+-            pthread_mutex_unlock(&tgt->lock);
+-        }
+-        return VA_STATUS_SUCCESS;
++        return VA_STATUS_ERROR_DECODING_ERROR;
+     }
+ 
+     /* Detect VP9 altref (show_frame=0): MPP decodes them as references but does
+@@ -1079,12 +1014,7 @@
+      * valid (placeholder content) so ExportSurfaceHandle always succeeds. */
+     if (is_hidden) {
+         RKSurface *tgt = surface_by_id(d, c->render_target);
+-        if (tgt) {
+-            pthread_mutex_lock(&tgt->lock);
+-            tgt->decoded = true;
+-            pthread_cond_signal(&tgt->cond);
+-            pthread_mutex_unlock(&tgt->lock);
+-        }
++        if (tgt) tgt->decoded = true;
+         return VA_STATUS_SUCCESS;
+     }
+ 
+@@ -1098,7 +1028,7 @@
+ 
+ static VAStatus rk_EndPicture(VADriverContextP ctx, VAContextID ctx_id) {
+     LOG("EndPicture: ctx=0x%x", ctx_id);
+-    RKDriver  *d = drv_from_ctx(ctx);
++    LOCK_DRIVER(ctx);
+     RKContext *c = context_by_id(d, ctx_id);
+     if (!c) return VA_STATUS_ERROR_INVALID_CONTEXT;
+ 
+@@ -1108,326 +1038,12 @@
+     else
+         st = do_generic_decode(c, d);
+ 
++    RKSurface *s = surface_by_id(d, c->render_target);
++    if (s && st != VA_STATUS_SUCCESS) s->failed = true;
+     return st;
+ }
+ 
+-static VAStatus rk_SyncSurface(VADriverContextP ctx, VASurfaceID id) {
+-    RKDriver  *d = drv_from_ctx(ctx);
+-    RKSurface *s = surface_by_id(d, id);
+-    if (!s) return VA_STATUS_ERROR_INVALID_SURFACE;
+-
+-    pthread_mutex_lock(&s->lock);
+-    bool ready  = s->decoded || (s->ctx_id == 0);  /* not started = placeholder valid */
+-    VAContextID cid = s->ctx_id;
+-    pthread_mutex_unlock(&s->lock);
+-
+-    if (ready) {
+-        LOG("SyncSurface: surface=0x%x prime_fd=%d ready", id, s->prime_fd);
+-        return VA_STATUS_SUCCESS;
+-    }
+-
+-    /* EndPicture already polled 500ms; if the surface still isn't decoded
+-     * (B-frame pipeline priming, slow keyframe), actively drain MPP here
+-     * instead of sleeping on a cond that will never be signalled. */
+-    RKContext *c = context_by_id(d, cid);
+-    struct timespec deadline;
+-    clock_gettime(CLOCK_REALTIME, &deadline);
+-    deadline.tv_sec += 3;
+-
+-    LOG("SyncSurface: surface=0x%x draining MPP ctx=0x%x", id, cid);
+-    for (;;) {
+-        pthread_mutex_lock(&s->lock);
+-        bool done = s->decoded;
+-        pthread_mutex_unlock(&s->lock);
+-        if (done) { LOG("SyncSurface: surface=0x%x OK prime_fd=%d", id, s->prime_fd); break; }
+-
+-        struct timespec now;
+-        clock_gettime(CLOCK_REALTIME, &now);
+-        if (now.tv_sec > deadline.tv_sec ||
+-            (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec)) {
+-            LOG("SyncSurface: TIMEOUT surface=0x%x prime_fd=%d", id, s->prime_fd);
+-            break;
+-        }
+-
+-        if (c) {
+-            MppFrame frame = NULL;
+-            if (c->mpi->decode_get_frame(c->mpp, &frame) == MPP_OK && frame) {
+-                assign_mpp_frame(frame, c, d);
+-                continue; /* recheck immediately without sleeping */
+-            }
+-        }
+-        usleep(1000);
+-    }
+-    pthread_mutex_lock(&s->lock);
+-    bool final_ok = s->decoded;
+-    pthread_mutex_unlock(&s->lock);
+-    return final_ok ? VA_STATUS_SUCCESS : VA_STATUS_ERROR_DECODING_ERROR;
+-}
+-
+-static VAStatus rk_SyncSurface2(VADriverContextP ctx,
+-                                  VASurfaceID id, uint64_t timeout_ns) {
+-    (void)timeout_ns;
+-    return rk_SyncSurface(ctx, id);
+-}
+-
+-static VAStatus rk_QuerySurfaceStatus(VADriverContextP ctx,
+-                                       VASurfaceID id,
+-                                       VASurfaceStatus *status) {
+-    RKDriver  *d = drv_from_ctx(ctx);
+-    RKSurface *s = surface_by_id(d, id);
+-    if (!s) return VA_STATUS_ERROR_INVALID_SURFACE;
+-    pthread_mutex_lock(&s->lock);
+-    *status = s->decoded ? VASurfaceReady : VASurfaceRendering;
+-    pthread_mutex_unlock(&s->lock);
+-    LOG("QuerySurfaceStatus: surface=0x%x status=%s", id,
+-        (*status == VASurfaceReady) ? "Ready" : "Rendering");
+-    return VA_STATUS_SUCCESS;
+-}
+-
+-static VAStatus rk_ExportSurfaceHandle(VADriverContextP ctx,
+-                                        VASurfaceID id,
+-                                        uint32_t mem_type,
+-                                        uint32_t flags,
+-                                        void *descriptor) {
+-    RKDriver  *d = drv_from_ctx(ctx);
+-    RKSurface *s = surface_by_id(d, id);
+-    LOG("ExportSurfaceHandle: surface=0x%x mem_type=0x%x flags=0x%x",
+-        id, mem_type, flags);
+-    if (!s) return VA_STATUS_ERROR_INVALID_SURFACE;
+-    (void)flags;
+-
+-    if (mem_type != VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2) {
+-        LOG("ExportSurfaceHandle: unsupported mem_type 0x%x", mem_type);
+-        return VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE;
+-    }
+-
+-    /* If decode is in progress, sync now so the exported DMA-BUF contains the
+-     * correct frame. Firefox calls ExportSurfaceHandle before SyncSurface when
+-     * EndPicture is async; without this the EGLImage gets stale data. */
+-    pthread_mutex_lock(&s->lock);
+-    bool needs_sync = !s->decoded && (s->ctx_id != 0);
+-    pthread_mutex_unlock(&s->lock);
+-    if (needs_sync)
+-        rk_SyncSurface(ctx, id);
+-
+-    pthread_mutex_lock(&s->lock);
+-    int fd       = s->prime_fd;
+-    int hs       = s->hstride ? s->hstride : s->width;
+-    int vs       = s->vstride ? s->vstride : s->height;
+-    bool decoded = s->decoded;
+-    bool is_placeholder = (s->pvptr != NULL);
+-    bool is_10bit = MPP_FRAME_FMT_IS_YUV_10BIT(s->fmt);
+-    pthread_mutex_unlock(&s->lock);
+-
+-    if (fd < 0) {
+-        LOG("ExportSurfaceHandle: prime_fd not ready (fd<0 decoded=%d), ERROR_INVALID_SURFACE", decoded);
+-        return VA_STATUS_ERROR_INVALID_SURFACE;
+-    }
+-
+-    int export_fd = dup(fd);
+-    if (export_fd < 0) {
+-        LOG("ExportSurfaceHandle: dup(%d) failed errno=%d, ERROR_ALLOCATION_FAILED", fd, errno);
+-        return VA_STATUS_ERROR_ALLOCATION_FAILED;
+-    }
+-
+-    LOG("ExportSurfaceHandle: surface=0x%x %dx%d stride=%dx%d export_fd=%d decoded=%d placeholder=%d 10bit=%d",
+-        id, s->width, s->height, hs, vs, export_fd, decoded, is_placeholder, is_10bit);
+-
+-    VADRMPRIMESurfaceDescriptor *desc = descriptor;
+-    memset(desc, 0, sizeof(*desc));
+-    desc->width       = (uint32_t)s->width;
+-    desc->height      = (uint32_t)s->height;
+-    desc->num_objects = 1;
+-    desc->objects[0].fd                  = export_fd;
+-    desc->objects[0].drm_format_modifier = 0; /* DRM_FORMAT_MOD_LINEAR */
+-
+-    bool composed = (flags & VA_EXPORT_SURFACE_COMPOSED_LAYERS) != 0;
+-
+-    /* COMPOSED_LAYERS: single NV12/P010 layer with 2 planes (mpv, GStreamer).
+-     * SEPARATE_LAYERS (default): R8/GR88 split planes (Firefox DMABufSurfaceYUV). */
+-    if (!is_10bit && composed) {
+-        desc->fourcc     = VA_FOURCC_NV12;
+-        desc->num_layers = 1;
+-        desc->objects[0].size           = (uint32_t)(hs * vs * 3 / 2);
+-        desc->layers[0].drm_format      = 0x3231564e; /* DRM_FORMAT_NV12 */
+-        desc->layers[0].num_planes      = 2;
+-        desc->layers[0].object_index[0] = 0;
+-        desc->layers[0].offset[0]       = 0;
+-        desc->layers[0].pitch[0]        = (uint32_t)hs;
+-        desc->layers[0].object_index[1] = 0;
+-        desc->layers[0].offset[1]       = (uint32_t)(hs * vs);
+-        desc->layers[0].pitch[1]        = (uint32_t)hs;
+-        return VA_STATUS_SUCCESS;
+-    }
+-    if (is_10bit && composed) {
+-        desc->fourcc     = VA_FOURCC_P010;
+-        desc->num_layers = 1;
+-        desc->objects[0].size           = (uint32_t)(hs * vs * 3);
+-        desc->layers[0].drm_format      = 0x30313050; /* DRM_FORMAT_P010 */
+-        desc->layers[0].num_planes      = 2;
+-        desc->layers[0].object_index[0] = 0;
+-        desc->layers[0].offset[0]       = 0;
+-        desc->layers[0].pitch[0]        = (uint32_t)(hs * 2);
+-        desc->layers[0].object_index[1] = 0;
+-        desc->layers[0].offset[1]       = (uint32_t)(hs * vs * 2);
+-        desc->layers[0].pitch[1]        = (uint32_t)(hs * 2);
+-        return VA_STATUS_SUCCESS;
+-    }
+-
+-    desc->num_layers = 2;
+-
+-    if (is_10bit) {
+-        /*
+-         * P010: 10-bit NV12 semi-planar.  Each luma/chroma sample is uint16.
+-         * Two-layer layout matching Firefox DMABufSurfaceYUV P010 import:
+-         *   layer 0 → DRM_FORMAT_R16    (Y,  16-bit luma, 10 significant bits)
+-         *   layer 1 → DRM_FORMAT_GR1616 (UV, 2×16-bit interleaved chroma)
+-         * Both layers share pitch = hs*2 (bytes per luma row).
+-         * UV offset = hs*vs*2 (Y plane size in bytes).
+-         */
+-        desc->fourcc                         = VA_FOURCC_P010;
+-        desc->objects[0].size                = (uint32_t)(hs * vs * 3);
+-        /* Y plane */
+-        desc->layers[0].drm_format           = 0x20363152; /* DRM_FORMAT_R16    */
+-        desc->layers[0].num_planes           = 1;
+-        desc->layers[0].object_index[0]      = 0;
+-        desc->layers[0].offset[0]            = 0;
+-        desc->layers[0].pitch[0]             = (uint32_t)(hs * 2);
+-        /* UV plane */
+-        desc->layers[1].drm_format           = 0x36315247; /* DRM_FORMAT_GR1616 */
+-        desc->layers[1].num_planes           = 1;
+-        desc->layers[1].object_index[0]      = 0;
+-        desc->layers[1].offset[0]            = (uint32_t)(hs * vs * 2);
+-        desc->layers[1].pitch[0]             = (uint32_t)(hs * 2);
+-    } else {
+-        /*
+-         * NV12: 8-bit YUV 4:2:0 semi-planar.
+-         * Firefox (DMABufSurfaceYUV) expects num_layers == plane count, each
+-         * layer being a single-plane view of the buffer:
+-         *   layer 0 → DRM_FORMAT_R8   (Y,  8-bit luma)
+-         *   layer 1 → DRM_FORMAT_GR88 (UV, interleaved chroma, 2 bytes/px)
+-         */
+-        desc->fourcc                         = VA_FOURCC_NV12;
+-        desc->objects[0].size                = (uint32_t)(hs * vs * 3 / 2);
+-        /* Y plane */
+-        desc->layers[0].drm_format           = 0x20203852; /* DRM_FORMAT_R8   */
+-        desc->layers[0].num_planes           = 1;
+-        desc->layers[0].object_index[0]      = 0;
+-        desc->layers[0].offset[0]            = 0;
+-        desc->layers[0].pitch[0]             = (uint32_t)hs;
+-        /* UV plane */
+-        desc->layers[1].drm_format           = 0x38385247; /* DRM_FORMAT_GR88 */
+-        desc->layers[1].num_planes           = 1;
+-        desc->layers[1].object_index[0]      = 0;
+-        desc->layers[1].offset[0]            = (uint32_t)(hs * vs);
+-        desc->layers[1].pitch[0]             = (uint32_t)hs;
+-    }
+-    return VA_STATUS_SUCCESS;
+-}
+-
+-static VAStatus rk_QueryImageFormats(VADriverContextP ctx,
+-                                      VAImageFormat *list, int *n) {
+-    (void)ctx;
+-    list[0].fourcc         = VA_FOURCC_NV12;
+-    list[0].byte_order     = VA_LSB_FIRST;
+-    list[0].bits_per_pixel = 12;
+-    list[1].fourcc         = VA_FOURCC_P010;
+-    list[1].byte_order     = VA_LSB_FIRST;
+-    list[1].bits_per_pixel = 24;
+-    *n = 2;
+-    return VA_STATUS_SUCCESS;
+-}
+-
+-static VAStatus rk_CreateImage(VADriverContextP ctx,
+-                                VAImageFormat *format,
+-                                int width, int height,
+-                                VAImage *image) {
+-    RKDriver *d = drv_from_ctx(ctx);
+-    (void)format;
+-
+-    VABufferID buf_id;
+-    unsigned int stride = (unsigned int)((width + 15) & ~15);
+-    unsigned int size   = stride * (unsigned int)height * 3 / 2;
+-    VAStatus st = rk_CreateBuffer(ctx, 0, VAImageBufferType, size, 1,
+-                                  NULL, &buf_id);
+-    if (st != VA_STATUS_SUCCESS) return st;
+-
+-    memset(image, 0, sizeof(*image));
+-    image->image_id    = buf_id; /* reuse buf_id as image_id for simplicity */
+-    image->buf         = buf_id;
+-    image->format      = *format;
+-    image->width       = (unsigned short)width;
+-    image->height      = (unsigned short)height;
+-    image->num_planes  = 2;
+-    image->pitches[0]  = stride;
+-    image->pitches[1]  = stride;
+-    image->offsets[0]  = 0;
+-    image->offsets[1]  = stride * (unsigned int)height;
+-    image->data_size   = size;
+-    (void)d;
+-    return VA_STATUS_SUCCESS;
+-}
+-
+-static VAStatus rk_DeriveImage(VADriverContextP ctx,
+-                                VASurfaceID sid, VAImage *image) {
+-    RKDriver  *d = drv_from_ctx(ctx);
+-    RKSurface *s = surface_by_id(d, sid);
+-    if (!s) return VA_STATUS_ERROR_INVALID_SURFACE;
+-
+-    /* pvptr is not CPU-mappable as a shared VAImage; force callers to use
+-     * vaGetImage instead (copies pixels, but always works). */
+-    (void)image;
+-    return VA_STATUS_ERROR_OPERATION_FAILED;
+-
+-    VAImageFormat fmt;
+-    memset(&fmt, 0, sizeof(fmt));
+-    fmt.fourcc = VA_FOURCC_NV12;
+-    return rk_CreateImage(ctx, &fmt, s->width, s->height, image);
+-}
+-
+-static VAStatus rk_DestroyImage(VADriverContextP ctx, VAImageID id) {
+-    return rk_DestroyBuffer(ctx, (VABufferID)id);
+-}
+-
+-/* ── stub implementations ────────────────────────────────────── */
+-
+-/* Suppress -Wunused-parameter for pure stub functions */
+-#pragma GCC diagnostic push
+-#pragma GCC diagnostic ignored "-Wunused-parameter"
+-
+-static VAStatus rk_SetImagePalette(VADriverContextP ctx, VAImageID image,
+-                                    unsigned char *palette)
+-{ return VA_STATUS_SUCCESS; }
+-
+-static VAStatus rk_GetImage(VADriverContextP ctx, VASurfaceID surface_id,
+-                             int x, int y, unsigned int w,
+-                             unsigned int h, VAImageID image_id)
+-{
+-    (void)x; (void)y; (void)w; (void)h;
+-    RKDriver  *d  = drv_from_ctx(ctx);
+-    RKSurface *s  = surface_by_id(d, surface_id);
+-    RKBuffer  *ib = buffer_by_id(d, (VABufferID)image_id);
+-    if (!s || !ib || !s->pvptr || !ib->data) return VA_STATUS_ERROR_INVALID_SURFACE;
+-
+-    int hs  = s->hstride ? s->hstride : s->width;
+-    int vs  = s->vstride ? s->vstride : s->height;
+-    bool i10 = MPP_FRAME_FMT_IS_YUV_10BIT(s->fmt);
+-    int bpp  = i10 ? 2 : 1;
+-    /* image stride matches rk_CreateImage: (width+15)&~15 */
+-    int img_hs = (int)(((unsigned int)s->width + 15u) & ~15u) * bpp;
+-
+-    const uint8_t *sp = (const uint8_t *)s->pvptr;
+-    uint8_t       *dp = (uint8_t *)ib->data;
+-    /* Y plane */
+-    for (int r = 0; r < s->height; r++)
+-        memcpy(dp + r * img_hs, sp + r * hs * bpp, (size_t)img_hs);
+-    /* UV plane: src at hs*vs, dst at img_hs*height */
+-    const uint8_t *su = sp + (size_t)hs * vs * bpp;
+-    uint8_t       *du = dp + (size_t)img_hs * s->height;
+-    for (int r = 0; r < s->height / 2; r++)
+-        memcpy(du + r * img_hs, su + r * hs * bpp, (size_t)img_hs);
+-    return VA_STATUS_SUCCESS;
+-}
++#include "va-images.h"
+ 
+ static VAStatus rk_PutImage(VADriverContextP ctx, VASurfaceID surface,
+                              VAImageID image, int src_x, int src_y,
+@@ -1498,7 +1114,7 @@
+                                VABufferType *type, unsigned int *size,
+                                unsigned int *num_elements)
+ {
+-    RKDriver *d = drv_from_ctx(ctx);
++    LOCK_DRIVER(ctx);
+     RKBuffer *b = buffer_by_id(d, buf_id);
+     if (!b) return VA_STATUS_ERROR_INVALID_BUFFER;
+     if (type)         *type         = b->type;
+@@ -1551,13 +1167,12 @@
+     attrib_list[1].value.type        = VAGenericValueTypeInteger;
+     attrib_list[1].value.value.i     = VA_FOURCC_P010;
+ 
+-    /* Memory type: VA-managed + DRM PRIME 2 */
++    /* Allocation: VA-managed only. PRIME 2 is supported for export. */
+     attrib_list[2].type              = VASurfaceAttribMemoryType;
+     attrib_list[2].flags             = VA_SURFACE_ATTRIB_GETTABLE |
+                                        VA_SURFACE_ATTRIB_SETTABLE;
+     attrib_list[2].value.type        = VAGenericValueTypeInteger;
+-    attrib_list[2].value.value.i     = (int)(VA_SURFACE_ATTRIB_MEM_TYPE_VA |
+-                                       VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2);
++    attrib_list[2].value.value.i     = (int)(VA_SURFACE_ATTRIB_MEM_TYPE_VA);
+ 
+     /* Max/Min resolution (Chromium needs MaxWidth+MaxHeight for its profile table) */
+     attrib_list[3].type              = VASurfaceAttribMaxWidth;
+@@ -1581,16 +1196,9 @@
+     attrib_list[6].value.value.i     = 16;
+ 
+     *num_attribs = n;
+-    LOG("QuerySurfaceAttributes: returned %u attribs (NV12, P010, DRM_PRIME_2, MaxW/H, MinW/H)", n);
+-    return VA_STATUS_SUCCESS;
+-}
+-
+-static VAStatus rk_AcquireBufferHandle(VADriverContextP ctx,
+-                                        VABufferID buf_id, VABufferInfo *buf_info)
+-{ return VA_STATUS_ERROR_UNIMPLEMENTED; }
+-
+-static VAStatus rk_ReleaseBufferHandle(VADriverContextP ctx, VABufferID buf_id)
+-{ return VA_STATUS_SUCCESS; }
++    LOG("QuerySurfaceAttributes: returned %u attribs (NV12, P010, VA, MaxW/H, MinW/H)", n);
++    return VA_STATUS_SUCCESS;
++}
+ 
+ static VAStatus rk_CreateMFContext(VADriverContextP ctx,
+                                     VAMFContextID *mfe_context)
+@@ -1671,6 +1279,7 @@
+     LOG("__vaDriverInit_1_20: entry");
+     RKDriver *d = calloc(1, sizeof(*d));
+     if (!d) return VA_STATUS_ERROR_ALLOCATION_FAILED;
++    if (pthread_mutex_init(&d->mutex, NULL)) { free(d); return VA_STATUS_ERROR_ALLOCATION_FAILED; }
+     ctx->pDriverData = d;
+ 
+     ctx->version_major        = VA_MAJOR_VERSION;
+@@ -1681,7 +1290,7 @@
+     ctx->max_image_formats    = 4;
+     ctx->max_subpic_formats   = 4;
+     ctx->max_display_attributes = 4;
+-    ctx->str_vendor           = "Rockchip MPP VA-API Driver 0.1";
++    ctx->str_vendor           = "Rockchip MPP VA-API Driver 0.1 (W603E VLC)";
+ 
+     struct VADriverVTable *v = ctx->vtable;
+     v->vaTerminate                = rk_Terminate;
+@@ -1744,6 +1353,6 @@
+     v->vaSyncBuffer               = rk_SyncBuffer;
+     v->vaCopy                     = rk_Copy;
+ 
+-    LOG("driver init OK — Rockchip RK3588 MPP");
+-    return VA_STATUS_SUCCESS;
+-}
++    LOG("driver init OK — W603E VLC");
++    return VA_STATUS_SUCCESS;
++}

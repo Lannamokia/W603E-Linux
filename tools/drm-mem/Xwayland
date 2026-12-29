@@ -1,0 +1,7 @@
+#!/bin/sh
+# KWin finds this through PATH. Keep its display workaround and all passed FDs.
+lib=/usr/local/lib/libw603e-prime-close.so
+if [ -r "$lib" ]; then
+    export LD_PRELOAD="$lib${LD_PRELOAD:+:$LD_PRELOAD}"
+fi
+exec /usr/bin/Xwayland "$@"

@@ -1,0 +1,37 @@
+--- a/rockchip_drv_video.c
++++ b/rockchip_drv_video.c
+@@ -209,6 +209,15 @@
+ 
+ /* ── VADriverVTable implementations ──────────────────────────── */
+ 
++/* Flush delayed decoder frames before destroying the MPP buffer group. */
++static void wili_release_context(RKContext *c) {
++    if (c->mpp) {
++        if (c->mpi && c->mpi->reset) c->mpi->reset(c->mpp);
++        mpp_destroy(c->mpp);
++    }
++    free(c->hevc_ps);
++    memset(c, 0, sizeof(*c));
++}
+ static VAStatus rk_Terminate(VADriverContextP ctx) {
+     LOG("Terminate: cleaning up driver");
+     RKDriver *d = drv_from_ctx(ctx);
+@@ -225,7 +234,7 @@
+     }
+     for (int i = 0; i < MAX_CONTEXTS; i++) {
+         if (!d->contexts[i].used) continue;
+-        if (d->contexts[i].mpp) mpp_destroy(d->contexts[i].mpp);
++        wili_release_context(&d->contexts[i]);
+     }
+     for (int i = 0; i < MAX_BUFFERS; i++) {
+         if (d->buffers[i].used) free(d->buffers[i].data);
+@@ -539,8 +548,7 @@
+     RKDriver *d = drv_from_ctx(ctx);
+     RKContext *c = context_by_id(d, id);
+     if (!c) return VA_STATUS_ERROR_INVALID_CONTEXT;
+-    if (c->mpp) mpp_destroy(c->mpp);
+-    memset(c, 0, sizeof(*c));
++    wili_release_context(c);
+     return VA_STATUS_SUCCESS;
+ }
+ 

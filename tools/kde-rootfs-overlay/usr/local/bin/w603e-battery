@@ -1,0 +1,19 @@
+#!/bin/sh
+# Read the real SBS gauge, not the RK817 placeholder. XF86Battery is already
+# bound to PowerDevil's profile switcher; this action must never change policy.
+pack=/sys/class/power_supply/sbs-0-000b
+percent=$(cat "$pack/capacity" 2>/dev/null) || percent=
+status=$(cat "$pack/status" 2>/dev/null) || status=
+icon=battery
+case "$status" in
+    Charging)       state='正在充电'; icon=battery-charging ;;
+    Discharging)    state='正在使用电池' ;;
+    Full)           state='已充满'; icon=battery-full ;;
+    'Not charging') state='未充电' ;;
+    *)              state='电池电量' ;;
+esac
+case "$percent" in
+    ''|*[!0-9]*) text='暂时无法读取电池电量' ;;
+    *) text="$state  $percent%" ;;
+esac
+exec /usr/bin/busctl --user call org.kde.plasmashell /org/kde/osdService org.kde.osdService showText ss "$icon" "$text"
