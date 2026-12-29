@@ -6,6 +6,23 @@
 充电策略仅针对本项目 V2、0x6601 控制器和 NB0247-26A589 电池。其他硬件可能无法充电或显示电池。
 R5 全量镜像尚未刷机验收，冷启动、显示和充电仍需实测。首次测试须有人看护，不要无人值守充电或批量部署。
 
+【变砖警告】已开启安全启动（Secure Boot）的设备严禁刷写本固件，否则会变砖！
+
+W603E 有多个硬件版本，部分版本的 CPU（SoC）已烧录安全启动熔丝。不能仅凭型号判断是否可刷。
+进入 Loader 或擦除 eMMC 之前，必须在原厂 Android 下通过 ADB root shell 核验本机的启动参数。
+
+1. 在原厂 Android 中开启 USB 调试，连接电脑并授权。在电脑终端依次执行：
+   adb root
+   adb wait-for-device
+   adb shell
+2. 进入 Android shell 后先执行 id，确认输出包含 uid=0，再执行：
+   cat /proc/cmdline
+   if [ -r /proc/bootconfig ]; then cat /proc/bootconfig; fi
+3. 检查全部输出。只要看到 fuse.programmed=1 或 androidboot.secureboot=1 中的任意一项，立即停止，不要刷写。
+   bootconfig 中的值可能带引号，例如 androidboot.secureboot = "1" 同样表示已开启，禁止刷写。
+   无法取得 root 权限、字段缺失、结果不一致或无法确认安全启动已关闭时，也不要刷写。
+   未找到字段不等于安全启动已关闭。
+
 01  刷机前
 
 • 将原系统、个人文件及设备专属数据备份到其他介质，准备好可用的恢复固件和进入 Loader 的方法。
@@ -23,7 +40,7 @@ R5 全量镜像尚未刷机验收，冷启动、显示和充电仍需实测。�
 1. 保存工作，断开无关的 Rockchip 设备。按该机已有方式进入 Loader，或使用已确认的 MaskROM 恢复方式。
    若已运行本项目旧版 KDE，可从桌面「重启到 Loader」入口进入。先等系统退出、进入 Loader 后，再用刷机接口连接 Windows 电脑。
 2. 确认 RKDevTool 只识别到目标板。在「升级固件」页点「固件」，选择本目录的 update.img。
-3. 再次确认机型、备份和供电后点「升级」。不要在「下载镜像」里把本文件写到 boot 分区。
+3. 再次确认安全启动已关闭，并核对机型、备份和供电后点「升级」。不要在「下载镜像」里把本文件写到 boot 分区。
    写入、校验期间不要断电、拔线或合盖。等待工具报告成功；失败时保留日志，先排查再恢复。
 4. 本包包括 MiniLoader、分区参数、U-Boot、misc、resource、boot 和 ext4 rootfs。
    不必另刷设备树、安装音频补丁或旧系统用的 USB 兼容包。此包不更新键盘 EC 固件，也不是原厂 Android 恢复包。

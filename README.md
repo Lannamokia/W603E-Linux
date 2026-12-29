@@ -1,8 +1,34 @@
 # W603E V2 Linux
 
+> [!CAUTION]
+> **已开启安全启动（Secure Boot）的设备严禁刷写本固件，否则会变砖。**
+>
+> W603E 有多个硬件版本，部分版本的 CPU（SoC）已烧录安全启动熔丝。不能仅凭型号判断是否可刷。刷机前必须在原厂 Android 下通过 ADB root shell 核验本机的启动参数。
+>
+> 只要看到 `fuse.programmed=1` 或 `androidboot.secureboot=1` 中的任意一项，**立即停止，不要刷写**。无法取得 root 权限、字段缺失、结果不一致或无法确认安全启动已关闭时，也不要刷写。**未找到字段不等于安全启动已关闭。**
+
 中兴 W603E V2（W603E_MH / RK3568 / MT7663S）的 Debian 13 arm64 桌面移植。当前发行配置为 Linux 6.12.69 #16、KDE Plasma 6.3.6 Wayland 和 Mesa Panfrost。非原厂固件，不适用于仅型号相似的设备。
 
 **刷写 `update.img` 会重建 GPT，覆盖 eMMC 上的系统和用户数据。** 先离线备份，核对主板、屏幕、电池及充电控制器。自动验证不等于实机冷启动或充电安全验收，初次测试请现场看护。详见[刷机及验收说明](tools/release/README_mesa16_zh-CN.txt)。首次启动需为 `w603e` 设置密码，默认锁定 root 密码，SSH 不自动启动。
+
+## 刷机前核验安全启动
+
+在原厂 Android 中开启 USB 调试，连接电脑并授权。进入 Loader 或擦除 eMMC **之前**，在电脑终端依次执行：
+
+```sh
+adb root
+adb wait-for-device
+adb shell
+```
+
+进入 Android shell 后先执行 `id`，确认输出包含 `uid=0`，再读取启动参数：
+
+```sh
+cat /proc/cmdline
+if [ -r /proc/bootconfig ]; then cat /proc/bootconfig; fi
+```
+
+检查全部输出中的 `fuse.programmed` 和 `androidboot.secureboot`。`bootconfig` 中的值可能带引号，例如 `androidboot.secureboot = "1"` 同样表示已开启，禁止刷写。
 
 ## 下载
 
